@@ -43,6 +43,13 @@ Named files:
     nitroarchive -c -i source.img -o source.nar
     nitroarchive -d -i source.nar -o source.img
 
+HTTP, HTTPS, and S3 URLs are also accepted as streaming inputs. S3 URLs can also be used as outputs. S3 inputs and outputs use the same credentials and endpoint configuration as FUSE mode:
+
+    nitroarchive -c -i s3://flexvega-backup/playground/narchive.img.fat32 -o source.nar
+    nitroarchive -d -i https://downloads.example.com/source.nar -o source.img
+    nitroarchive -c -i source.img -o s3://archive-bucket/images/source.nar
+    nitroarchive -d -i source.nar -o s3://archive-bucket/images/source.img
+
 Configure block and checkpoint sizes in bytes:
 
     nitroarchive -c -block-size 8388608 -checkpoint 524288000 -i source -o source.nar
@@ -63,6 +70,28 @@ Prefer the environment variable so the key is not exposed in process listings:
 
 `-key` is also accepted. Prefixes `hex:` and `base64:` are optional. Encryption uses a random per-archive nonce prefix and a unique record sequence number. Record metadata is authenticated as AES-GCM additional data. Losing the key makes encrypted data and indexes unrecoverable.
 
+## Default configuration
+
+NitroArchive first loads JSON defaults and S3 credentials from `~/.nitroarchiverc`. If that file does not exist, it searches for `.nitroarchiverc` from the current working directory upward through its parent directories. Start the interactive configuration wizard with:
+
+    nitroarchive -wizardconfig
+
+The wizard configures block and checkpoint sizes, an optional encryption key, AWS credentials, region, S3-compatible endpoint, and path-style addressing. It can test access to an `s3://bucket/object` before saving. If the test fails, the wizard reports the error and still offers to save the configuration.
+
+Command-line options override file defaults. `NITROARCHIVE_KEY` overrides the configured key when `-key` is not supplied. AWS and `NITROARCHIVE_S3_*` environment variables override corresponding configured S3 values. Because the file can contain secrets, it is written with user-only permissions.
+
+Example configuration:
+
+    {
+      "block_size": 4194304,
+      "checkpoint": 262144000,
+      "aws_access_key_id": "...",
+      "aws_secret_access_key": "...",
+      "aws_region": "us-east-1",
+      "s3_endpoint": "https://s3.example.com",
+      "s3_path_style": true
+    }
+
 ## FUSE
 
 Mount a local archive:
@@ -79,7 +108,7 @@ Mount S3:
 
     nitroarchive --fuse s3://my-bucket/images/source.nar /mnt/nitro
 
-Unmount with the platform's normal command, such as `fusermount3 -u /mnt/nitro` or `umount /mnt/nitro`.
+The mount is read-only and uses FUSE's `allow_other` setting so users other than the mounting user can access it. Non-root users may need `user_allow_other` enabled in `/etc/fuse.conf`. Unmount with the platform's normal command, such as `fusermount3 -u /mnt/nitro` or `umount /mnt/nitro`. On SIGINT or SIGTERM, NitroArchive attempts a graceful unmount and falls back to a forced/lazy unmount after five seconds.
 
 The final index must be present for FUSE mode. Streaming decompression can recover complete blocks from an incomplete archive, but random access requires a complete final footer/index in this release.
 
@@ -103,7 +132,7 @@ NitroArchive uses the standard AWS SDK credential chain. Common variables includ
     export AWS_REGION=eu-west-1
     nitroarchive --fuse s3://company-archives/disk.nar /mnt/nitro
 
-IAM requires `s3:GetObject` for both `HeadObject` and range `GetObject` operations.
+S3 inputs require `s3:GetObject` for both `HeadObject` and range `GetObject` operations. S3 outputs require `s3:PutObject`.
 
 ### OVHcloud Object Storage
 

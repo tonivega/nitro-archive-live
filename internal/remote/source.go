@@ -10,9 +10,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
+	appconfig "archive-remote.nitrobutton.com/nitroarchive/internal/config"
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
@@ -58,7 +61,86 @@ func (s *s3Source) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
+type s3Sink struct {
+	writer *io.PipeWriter
+	done   chan error
+	once   sync.Once
+	err    error
+}
+
+func (s *s3Sink) Write(p []byte) (int, error) { return s.writer.Write(p) }
+func (s *s3Sink) Close() error {
+	s.once.Do(func() {
+		if err := s.writer.Close(); err != nil {
+			s.err = err
+		}
+		if err := <-s.done; s.err == nil {
+			s.err = err
+		}
+	})
+	return s.err
+}
+
+func parseS3URL(name string) (string, string, error) {
+	u, err := url.Parse(name)
+	if err != nil || u.Scheme != "s3" {
+		return "", "", errors.New("invalid S3 URL")
+	}
+	bucket, key := u.Host, strings.TrimPrefix(u.Path, "/")
+	if bucket == "" || key == "" {
+		return "", "", errors.New("S3 URL must be s3://bucket/key")
+	}
+	return bucket, key, nil
+}
+
+func newS3Client(ctx context.Context, defaults appconfig.Config) (*s3.Client, error) {
+	region := os.Getenv("AWS_REGION")
+	if region == "" { region = defaults.AWSRegion }
+	if region == "" { region = "us-east-1" }
+	loadOptions := []func(*awsconfig.LoadOptions) error{awsconfig.WithRegion(region)}
+	if os.Getenv("AWS_ACCESS_KEY_ID") == "" && os.Getenv("AWS_SECRET_ACCESS_KEY") == "" && defaults.AWSAccessKeyID != "" && defaults.AWSSecretAccessKey != "" {
+		provider := credentials.NewStaticCredentialsProvider(defaults.AWSAccessKeyID, defaults.AWSSecretAccessKey, defaults.AWSSessionToken)
+		loadOptions = append(loadOptions, awsconfig.WithCredentialsProvider(provider))
+	}
+	cfg, err := awsconfig.LoadDefaultConfig(ctx, loadOptions...)
+	if err != nil { return nil, err }
+	return s3.NewFromConfig(cfg, func(o *s3.Options) {
+		endpoint := os.Getenv("NITROARCHIVE_S3_ENDPOINT")
+		if endpoint == "" { endpoint = defaults.S3Endpoint }
+		if endpoint != "" { o.BaseEndpoint = aws.String(endpoint) }
+		if _, present := os.LookupEnv("NITROARCHIVE_S3_PATH_STYLE"); present {
+			o.UsePathStyle = envBool("NITROARCHIVE_S3_PATH_STYLE")
+		} else {
+			o.UsePathStyle = defaults.S3PathStyle
+		}
+	}), nil
+}
+
+// CreateWithConfig streams a new object to an S3 URL using the configured credentials and endpoint.
+func CreateWithConfig(ctx context.Context, name string, defaults appconfig.Config) (io.WriteCloser, error) {
+	bucket, key, err := parseS3URL(name)
+	if err != nil { return nil, err }
+	client, err := newS3Client(ctx, defaults)
+	if err != nil { return nil, err }
+	reader, writer := io.Pipe()
+	sink := &s3Sink{writer: writer, done: make(chan error, 1)}
+	go func() {
+		_, uploadErr := client.PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: reader})
+		if uploadErr != nil {
+			reader.CloseWithError(uploadErr)
+		} else {
+			reader.Close()
+		}
+		sink.done <- uploadErr
+	}()
+	return sink, nil
+}
+
 func Open(ctx context.Context, name string) (Source, error) {
+	return OpenWithConfig(ctx, name, appconfig.Defaults())
+}
+
+func OpenWithConfig(ctx context.Context, name string, defaults appconfig.Config) (Source, error) {
 	u, err := url.Parse(name)
 	if err == nil && (u.Scheme == "http" || u.Scheme == "https") {
 		client := &http.Client{}
@@ -72,16 +154,10 @@ func Open(ctx context.Context, name string) (Source, error) {
 		return &httpSource{client: client, url: name, size: size}, nil
 	}
 	if err == nil && u.Scheme == "s3" {
-		bucket, key := u.Host, strings.TrimPrefix(u.Path, "/")
-		if bucket == "" || key == "" { return nil, errors.New("S3 URL must be s3://bucket/key") }
-		region := os.Getenv("AWS_REGION")
-		if region == "" { region = "us-east-1" }
-		cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
+		bucket, key, err := parseS3URL(name)
 		if err != nil { return nil, err }
-		client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-			if endpoint := os.Getenv("NITROARCHIVE_S3_ENDPOINT"); endpoint != "" { o.BaseEndpoint = aws.String(endpoint) }
-			o.UsePathStyle = envBool("NITROARCHIVE_S3_PATH_STYLE")
-		})
+		client, err := newS3Client(ctx, defaults)
+		if err != nil { return nil, err }
 		head, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &bucket, Key: &key})
 		if err != nil { return nil, err }
 		if head.ContentLength == nil { return nil, errors.New("S3 object has no content length") }

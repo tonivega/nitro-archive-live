@@ -12,6 +12,7 @@ nitroarchive
 .env
 .env.*
 !.env.example
+.nitroarchiverc
 
 .idea/
 .vscode/

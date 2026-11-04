@@ -2,8 +2,14 @@ package mount
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"os/signal"
 	"syscall"
+	"time"
 
 	"archive-remote.nitrobutton.com/nitroarchive/internal/nar"
 	"github.com/hanwen/go-fuse/v2/fs"
@@ -32,9 +38,95 @@ func (f *archiveFile) Read(ctx context.Context, handle fs.FileHandle, dest []byt
 	return fuse.ReadResultData(dest[:n]), 0
 }
 
+const unmountTimeout = 5 * time.Second
+
 func Run(archive *nar.Reader, mountPoint string) error {
-	server, err := fs.Mount(mountPoint, &root{archive: archive}, &fs.Options{MountOptions: fuse.MountOptions{Options: []string{"ro"}, Name: "nitroarchive", FsName: "nitrobutton-archive-remote"}})
+	server, err := fs.Mount(mountPoint, &root{archive: archive}, &fs.Options{MountOptions: fuse.MountOptions{
+		AllowOther: true,
+		Options:    []string{"ro"},
+		Name:       "nitroarchive",
+		FsName:     "nitrobutton-archive-remote",
+	}})
 	if err != nil { return err }
-	server.Wait()
-	return nil
+
+	stopped := make(chan struct{})
+	go func() {
+		server.Wait()
+		close(stopped)
+	}()
+
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+
+	select {
+	case <-stopped:
+		return nil
+	case <-signals:
+	}
+
+	graceful := make(chan error, 1)
+	go func() { graceful <- server.Unmount() }()
+	timer := time.NewTimer(unmountTimeout)
+	defer timer.Stop()
+
+	var gracefulErr error
+	select {
+	case <-stopped:
+		return nil
+	case gracefulErr = <-graceful:
+		if gracefulErr == nil {
+			select {
+			case <-stopped:
+				return nil
+			case <-timer.C:
+			}
+		}
+	case <-timer.C:
+	}
+
+	forceErr := forceUnmount(mountPoint)
+	if forceErr != nil {
+		if gracefulErr != nil {
+			return errors.Join(fmt.Errorf("graceful unmount: %w", gracefulErr), fmt.Errorf("forced unmount: %w", forceErr))
+		}
+		return fmt.Errorf("forced unmount: %w", forceErr)
+	}
+
+	select {
+	case <-stopped:
+		return nil
+	case <-time.After(unmountTimeout):
+		return errors.New("FUSE server did not stop after forced unmount")
+	}
+}
+
+func forceUnmount(mountPoint string) error {
+	commands := []struct {
+		name string
+		args []string
+	}{
+		{name: "fusermount3", args: []string{"-uz", mountPoint}},
+		{name: "fusermount", args: []string{"-uz", mountPoint}},
+		{name: "umount", args: []string{"-f", mountPoint}},
+		{name: "umount", args: []string{"-l", mountPoint}},
+	}
+	var attempts []error
+	for _, command := range commands {
+		path, err := exec.LookPath(command.name)
+		if err != nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), unmountTimeout)
+		err = exec.CommandContext(ctx, path, command.args...).Run()
+		cancel()
+		if err == nil {
+			return nil
+		}
+		attempts = append(attempts, fmt.Errorf("%s: %w", command.name, err))
+	}
+	if len(attempts) == 0 {
+		return errors.New("no fusermount or umount command is available")
+	}
+	return errors.Join(attempts...)
 }
