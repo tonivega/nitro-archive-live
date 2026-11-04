@@ -43,7 +43,7 @@ Named files:
     nitroarchive -c -i source.img -o source.nar
     nitroarchive -d -i source.nar -o source.img
 
-HTTP, HTTPS, and S3 URLs are also accepted as streaming inputs. S3 URLs can also be used as outputs. S3 inputs and outputs use the same credentials and endpoint configuration as FUSE mode:
+HTTP, HTTPS, and S3 URLs are also accepted as streaming inputs. S3 URLs can also be used as outputs. S3 inputs and outputs use the same credentials and endpoint configuration as FUSE mode. Outputs use multipart uploads; when the original input size is known, NitroArchive chooses a conservative part size from that size to remain safely below S3's 10,000-part limit. Unknown-size streams use a part size that supports the maximum S3 object size:
 
     nitroarchive -c -i s3://flexvega-backup/playground/narchive.img.fat32 -o source.nar
     nitroarchive -d -i https://downloads.example.com/source.nar -o source.img
@@ -54,7 +54,9 @@ Configure block and checkpoint sizes in bytes:
 
     nitroarchive -c -block-size 8388608 -checkpoint 524288000 -i source -o source.nar
 
-Compression remains streaming regardless of these settings. Memory use is approximately one uncompressed block, one compressed block, and the accumulated block index. Index snapshots are copies of the complete block table at that point, allowing a receiver or recovery tool to locate all preceding blocks before the final footer arrives.
+Compression remains streaming regardless of these settings. Memory use is approximately one uncompressed block, one compressed block, and the accumulated block index, plus one multipart part for S3 outputs. Index snapshots are copies of the complete block table at that point, allowing a receiver or recovery tool to locate all preceding blocks before the final footer arrives.
+
+Use `-verbose` to print progress every five seconds. Transfer totals, throughput, completion percentage, ETA when the input size is known, blocks and index snapshots processed, compression ratio, bytes saved, and a final strategy summary are written to stderr. In FUSE mode, verbose output reports internal getattr, open, read, cache-hit, block-load, byte, and error counters every ten seconds and when the mount stops.
 
 ## Encryption
 

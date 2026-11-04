@@ -27,6 +27,7 @@ func main() {
 }
 
 func run() error {
+	stderrWriter = os.Stderr
 	cfg, err := appconfig.Load()
 	if err != nil { return fmt.Errorf("load configuration: %w", err) }
 	var compress, decompress, fuseMode, wizardConfig, verbose bool
@@ -84,7 +85,7 @@ func run() error {
 		if err != nil { return err }
 		defer archive.Close()
 		logVerbose("mounting archive at %q", flag.Arg(1))
-		err = mount.Run(archive, flag.Arg(1))
+		err = mount.RunWithLogger(archive, flag.Arg(1), logVerbose)
 		if err == nil { logVerbose("FUSE mount stopped") }
 		return err
 	}
@@ -97,18 +98,40 @@ func run() error {
 	in, closeIn, err := openInputWithConfig(input, cfg)
 	if err != nil { return err }
 	defer closeIn()
-	logVerbose("input opened")
-	out, closeOut, err := openOutputWithConfig(output, cfg)
+	inputBytes := readerSize(in)
+	if inputBytes >= 0 {
+		logVerbose("input opened: size=%d bytes", inputBytes)
+	} else {
+		logVerbose("input opened: size unknown")
+	}
+	expectedOutput := int64(0)
+	if compress {
+		expectedOutput = safeCompressionUploadEstimate(inputBytes)
+	}
+	out, closeOut, err := openOutputWithConfigSized(output, cfg, expectedOutput)
 	if err != nil { return err }
 	logVerbose("output opened")
+	var progress *operationProgress
+	if verbose {
+		progress = newOperationProgress(operation, inputBytes)
+		in = progress.wrapReader(in)
+		out = progress.wrapWriter(out)
+		defer progress.close()
+	}
 	ok := false
 	defer func() { if !ok { closeOut() } }()
 	if compress {
-		w, err := nar.NewWriter(out, nar.Options{BlockSize: int(blockSize), CheckpointInterval: checkpoint, Key: key})
+		options := nar.Options{BlockSize: int(blockSize), CheckpointInterval: checkpoint, Key: key}
+		if progress != nil { options.Progress = progress.archiveProgress }
+		w, err := nar.NewWriter(out, options)
 		if err != nil { return err }
 		if _, err = w.Copy(in); err == nil { err = w.Close() }
 		if err != nil { return err }
-	} else if err = nar.Decode(in, out, key); err != nil { return err }
+	} else {
+		var progressFunc func(nar.Progress)
+		if progress != nil { progressFunc = progress.archiveProgress }
+		if err = nar.DecodeWithProgress(in, out, key, progressFunc); err != nil { return err }
+	}
 	if err = closeOut(); err != nil { return err }
 	ok = true
 	logVerbose("%s completed", operation)
@@ -146,9 +169,13 @@ func openOutput(name string) (io.Writer, func() error, error) {
 }
 
 func openOutputWithConfig(name string, cfg appconfig.Config) (io.Writer, func() error, error) {
+	return openOutputWithConfigSized(name, cfg, 0)
+}
+
+func openOutputWithConfigSized(name string, cfg appconfig.Config, expectedSize int64) (io.Writer, func() error, error) {
 	if name == "-" { return os.Stdout, func() error { return nil }, nil }
 	if strings.HasPrefix(name, "s3://") {
-		sink, err := remote.CreateWithConfig(context.Background(), name, cfg)
+		sink, err := remote.CreateWithConfigSized(context.Background(), name, cfg, expectedSize)
 		if err != nil { return nil, nil, err }
 		return sink, sink.Close, nil
 	}

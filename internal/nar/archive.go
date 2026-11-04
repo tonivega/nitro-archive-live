@@ -32,10 +32,18 @@ var (
 	footerMagic = [8]byte{'N', 'A', 'R', 'F', 'O', 'O', 'T', '1'}
 )
 
+type Progress struct {
+	RawBytes     uint64
+	ArchiveBytes uint64
+	Blocks       uint64
+	Indexes      uint64
+}
+
 type Options struct {
 	BlockSize          int
 	CheckpointInterval int64
 	Key                []byte
+	Progress           func(Progress)
 }
 
 type entry struct {
@@ -58,6 +66,8 @@ type Writer struct {
 	rawOffset  uint64
 	sequence   uint64
 	entries    []entry
+	indexes    uint64
+	progress   func(Progress)
 	closed     bool
 }
 
@@ -75,7 +85,7 @@ func NewWriter(out io.Writer, opt Options) (*Writer, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &Writer{out: out, enc: enc, blockSize: opt.BlockSize, checkpoint: opt.CheckpointInterval, nextIndex: opt.CheckpointInterval}
+	w := &Writer{out: out, enc: enc, blockSize: opt.BlockSize, checkpoint: opt.CheckpointInterval, nextIndex: opt.CheckpointInterval, progress: opt.Progress}
 	if len(opt.Key) != 0 {
 		if len(opt.Key) != 32 {
 			enc.Close()
@@ -165,6 +175,12 @@ func (w *Writer) writeRecord(kind byte, rawOffset uint64, rawLength uint32, plai
 	return e, nil
 }
 
+func (w *Writer) reportProgress() {
+	if w.progress != nil {
+		w.progress(Progress{RawBytes: w.rawOffset, ArchiveBytes: w.offset, Blocks: uint64(len(w.entries)), Indexes: w.indexes})
+	}
+}
+
 func (w *Writer) writeIndex() (uint64, uint64, error) {
 	payload := make([]byte, 8+len(w.entries)*32)
 	binary.LittleEndian.PutUint64(payload[:8], uint64(len(w.entries)))
@@ -178,6 +194,10 @@ func (w *Writer) writeIndex() (uint64, uint64, error) {
 	}
 	start := w.offset
 	_, err := w.writeRecord(recIndex, w.rawOffset, 0, payload)
+	if err == nil {
+		w.indexes++
+		w.reportProgress()
+	}
 	return start, w.offset - start, err
 }
 
@@ -196,6 +216,7 @@ func (w *Writer) Copy(in io.Reader) (int64, error) {
 			w.entries = append(w.entries, e)
 			w.rawOffset += uint64(n)
 			total += int64(n)
+			w.reportProgress()
 			if int64(w.rawOffset) >= w.nextIndex {
 				if _, _, writeErr = w.writeIndex(); writeErr != nil {
 					return total, writeErr
@@ -284,6 +305,10 @@ func validateRecordHeader(h []byte) error {
 
 // Decode streams all complete data blocks to out. A truncated tail is ignored so complete blocks remain recoverable.
 func Decode(in io.Reader, out io.Writer, key []byte) error {
+	return DecodeWithProgress(in, out, key, nil)
+}
+
+func DecodeWithProgress(in io.Reader, out io.Writer, key []byte, progress func(Progress)) error {
 	br := bufio.NewReader(in)
 	h := make([]byte, headerSize)
 	if _, err := io.ReadFull(br, h); err != nil {
@@ -298,6 +323,7 @@ func Decode(in io.Reader, out io.Writer, key []byte) error {
 		return err
 	}
 	defer dec.Close()
+	stats := Progress{ArchiveBytes: headerSize}
 	for {
 		prefix, err := br.Peek(8)
 		if err == io.EOF || err == bufio.ErrBufferFull || err == io.ErrUnexpectedEOF {
@@ -324,11 +350,14 @@ func Decode(in io.Reader, out io.Writer, key []byte) error {
 		} else if err != nil {
 			return err
 		}
+		stats.ArchiveBytes += uint64(recordSize + len(payload))
 		plain, err := f.open(rh, payload)
 		if err != nil {
 			return fmt.Errorf("decrypt record: %w", err)
 		}
 		if rh[0] != recBlock {
+			if rh[0] == recIndex { stats.Indexes++ }
+			if progress != nil { progress(stats) }
 			continue
 		}
 		raw, err := dec.DecodeAll(plain, nil)
@@ -341,6 +370,9 @@ func Decode(in io.Reader, out io.Writer, key []byte) error {
 		if _, err = out.Write(raw); err != nil {
 			return err
 		}
+		stats.RawBytes += uint64(len(raw))
+		stats.Blocks++
+		if progress != nil { progress(stats) }
 	}
 }
 
@@ -352,7 +384,18 @@ type Reader struct {
 	size   int64
 	mu     sync.Mutex
 	cached int
-	data   []byte
+	data       []byte
+	readCalls  uint64
+	blockLoads uint64
+	cacheHits  uint64
+	readBytes  uint64
+}
+
+type ReaderStats struct {
+	ReadCalls  uint64
+	BlockLoads uint64
+	CacheHits  uint64
+	ReadBytes  uint64
 }
 
 func Open(source io.ReaderAt, size int64, key []byte) (*Reader, error) {
@@ -426,11 +469,18 @@ func Open(source io.ReaderAt, size int64, key []byte) (*Reader, error) {
 
 func (r *Reader) Size() int64 { return r.size }
 func (r *Reader) Close() error { r.dec.Close(); return nil }
+func (r *Reader) Stats() ReaderStats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return ReaderStats{ReadCalls: r.readCalls, BlockLoads: r.blockLoads, CacheHits: r.cacheHits, ReadBytes: r.readBytes}
+}
 
 func (r *Reader) load(i int) ([]byte, error) {
 	if r.cached == i {
+		r.cacheHits++
 		return r.data, nil
 	}
+	r.blockLoads++
 	e := r.blocks[i]
 	rh := make([]byte, recordSize)
 	if _, err := r.source.ReadAt(rh, int64(e.RecordOffset)); err != nil {
@@ -470,6 +520,7 @@ func (r *Reader) ReadAt(p []byte, off int64) (int, error) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.readCalls++
 	total := 0
 	for len(p) > 0 && off < r.size {
 		i := sort.Search(len(r.blocks), func(i int) bool { return r.blocks[i].RawOffset+uint64(r.blocks[i].RawLength) > uint64(off) })
@@ -484,6 +535,7 @@ func (r *Reader) ReadAt(p []byte, off int64) (int, error) {
 		n := copy(p, data[inside:])
 		p, off, total = p[n:], off+int64(n), total+n
 	}
+	r.readBytes += uint64(total)
 	if len(p) != 0 {
 		return total, io.EOF
 	}

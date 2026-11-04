@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
 type Source interface {
@@ -62,20 +64,57 @@ func (s *s3Source) ReadAt(p []byte, off int64) (int, error) {
 }
 
 type s3Sink struct {
-	writer *io.PipeWriter
-	done   chan error
-	once   sync.Once
-	err    error
+	ctx       context.Context
+	client    *s3.Client
+	bucket    string
+	key       string
+	uploadID  string
+	partSize  int
+	buffer    []byte
+	parts     []types.CompletedPart
+	once      sync.Once
+	err       error
 }
 
-func (s *s3Sink) Write(p []byte) (int, error) { return s.writer.Write(p) }
+func (s *s3Sink) Write(p []byte) (int, error) {
+	if s.err != nil { return 0, s.err }
+	written := 0
+	for len(p) > 0 {
+		space := s.partSize - len(s.buffer)
+		n := len(p)
+		if n > space { n = space }
+		s.buffer = append(s.buffer, p[:n]...)
+		p, written = p[n:], written+n
+		if len(s.buffer) == s.partSize {
+			if err := s.uploadPart(); err != nil { s.err = err; return written, err }
+		}
+	}
+	return written, nil
+}
+
+func (s *s3Sink) uploadPart() error {
+	if len(s.parts) >= 10000 { return errors.New("S3 multipart upload would exceed 10,000 parts") }
+	partNumber := int32(len(s.parts) + 1)
+	out, err := s.client.UploadPart(s.ctx, &s3.UploadPartInput{Bucket: &s.bucket, Key: &s.key, UploadId: &s.uploadID, PartNumber: &partNumber, Body: bytes.NewReader(s.buffer)})
+	if err != nil { return err }
+	s.parts = append(s.parts, types.CompletedPart{ETag: out.ETag, PartNumber: &partNumber})
+	s.buffer = s.buffer[:0]
+	return nil
+}
+
 func (s *s3Sink) Close() error {
 	s.once.Do(func() {
-		if err := s.writer.Close(); err != nil {
-			s.err = err
+		if s.err == nil && len(s.buffer) > 0 { s.err = s.uploadPart() }
+		if s.err == nil && len(s.parts) == 0 {
+			_, s.err = s.client.PutObject(s.ctx, &s3.PutObjectInput{Bucket: &s.bucket, Key: &s.key, Body: bytes.NewReader(nil)})
+			_, _ = s.client.AbortMultipartUpload(s.ctx, &s3.AbortMultipartUploadInput{Bucket: &s.bucket, Key: &s.key, UploadId: &s.uploadID})
+			return
 		}
-		if err := <-s.done; s.err == nil {
-			s.err = err
+		if s.err == nil {
+			_, s.err = s.client.CompleteMultipartUpload(s.ctx, &s3.CompleteMultipartUploadInput{Bucket: &s.bucket, Key: &s.key, UploadId: &s.uploadID, MultipartUpload: &types.CompletedMultipartUpload{Parts: s.parts}})
+		}
+		if s.err != nil {
+			_, _ = s.client.AbortMultipartUpload(s.ctx, &s3.AbortMultipartUploadInput{Bucket: &s.bucket, Key: &s.key, UploadId: &s.uploadID})
 		}
 	})
 	return s.err
@@ -116,24 +155,35 @@ func newS3Client(ctx context.Context, defaults appconfig.Config) (*s3.Client, er
 	}), nil
 }
 
-// CreateWithConfig streams a new object to an S3 URL using the configured credentials and endpoint.
+// CreateWithConfig streams a new object to an S3 URL using a multipart upload.
 func CreateWithConfig(ctx context.Context, name string, defaults appconfig.Config) (io.WriteCloser, error) {
+	return CreateWithConfigSized(ctx, name, defaults, 0)
+}
+
+func CreateWithConfigSized(ctx context.Context, name string, defaults appconfig.Config, expectedSize int64) (io.WriteCloser, error) {
 	bucket, key, err := parseS3URL(name)
 	if err != nil { return nil, err }
 	client, err := newS3Client(ctx, defaults)
 	if err != nil { return nil, err }
-	reader, writer := io.Pipe()
-	sink := &s3Sink{writer: writer, done: make(chan error, 1)}
-	go func() {
-		_, uploadErr := client.PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: reader})
-		if uploadErr != nil {
-			reader.CloseWithError(uploadErr)
-		} else {
-			reader.Close()
-		}
-		sink.done <- uploadErr
-	}()
-	return sink, nil
+	created, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: &bucket, Key: &key})
+	if err != nil { return nil, err }
+	if created.UploadId == nil { return nil, errors.New("S3 did not return a multipart upload ID") }
+	partSize := choosePartSize(expectedSize)
+	return &s3Sink{ctx: ctx, client: client, bucket: bucket, key: key, uploadID: *created.UploadId, partSize: partSize, buffer: make([]byte, 0, partSize)}, nil
+}
+
+func choosePartSize(expectedSize int64) int {
+	const (
+		minimum = int64(8 << 20)
+		unknown = int64(512 << 20)
+		targetParts = int64(9000)
+		mib = int64(1 << 20)
+	)
+	if expectedSize <= 0 { return int(unknown) }
+	part := (expectedSize + targetParts - 1) / targetParts
+	if part < minimum { part = minimum }
+	part = ((part + mib - 1) / mib) * mib
+	return int(part)
 }
 
 func Open(ctx context.Context, name string) (Source, error) {

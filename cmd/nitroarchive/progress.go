@@ -1,0 +1,163 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"sync/atomic"
+	"time"
+
+	"archive-remote.nitrobutton.com/nitroarchive/internal/nar"
+)
+
+const progressInterval = 5 * time.Second
+
+type operationProgress struct {
+	operation string
+	total     int64
+	started   time.Time
+	input     atomic.Int64
+	output    atomic.Int64
+	raw       atomic.Int64
+	archive   atomic.Int64
+	blocks    atomic.Int64
+	indexes   atomic.Int64
+	stop      chan struct{}
+	done      chan struct{}
+}
+
+func newOperationProgress(operation string, total int64) *operationProgress {
+	p := &operationProgress{operation: operation, total: total, started: time.Now(), stop: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		defer close(p.done)
+		ticker := time.NewTicker(progressInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				p.report(false)
+			case <-p.stop:
+				return
+			}
+		}
+	}()
+	return p
+}
+
+func (p *operationProgress) wrapReader(r io.Reader) io.Reader {
+	return &countingReader{reader: r, count: &p.input}
+}
+
+func (p *operationProgress) wrapWriter(w io.Writer) io.Writer {
+	return &countingWriter{writer: w, count: &p.output}
+}
+
+func (p *operationProgress) archiveProgress(s nar.Progress) {
+	p.raw.Store(int64(s.RawBytes))
+	p.archive.Store(int64(s.ArchiveBytes))
+	p.blocks.Store(int64(s.Blocks))
+	p.indexes.Store(int64(s.Indexes))
+}
+
+func (p *operationProgress) close() {
+	close(p.stop)
+	<-p.done
+	p.report(true)
+}
+
+func (p *operationProgress) report(final bool) {
+	elapsed := time.Since(p.started)
+	if elapsed <= 0 {
+		elapsed = time.Nanosecond
+	}
+	in, out := p.input.Load(), p.output.Load()
+	processed := in
+	percent, eta := "", ""
+	if p.total > 0 {
+		if processed > p.total {
+			processed = p.total
+		}
+		percent = fmt.Sprintf(" %.1f%%", float64(processed)*100/float64(p.total))
+		if processed > 0 && processed < p.total {
+			remaining := time.Duration(float64(elapsed) * float64(p.total-processed) / float64(processed))
+			eta = " eta=" + remaining.Round(time.Second).String()
+		}
+	}
+	label := "progress"
+	if final {
+		label = "summary"
+	}
+	fmt.Fprintf(stderrWriter, "nitroarchive: %s %s%s elapsed=%s input=%s output=%s rate=%s/s%s blocks=%d indexes=%d",
+		p.operation, label, percent, elapsed.Round(time.Millisecond), formatBytes(in), formatBytes(out), formatBytes(int64(float64(in)/elapsed.Seconds())), eta, p.blocks.Load(), p.indexes.Load())
+	raw, archive := p.raw.Load(), p.archive.Load()
+	if raw > 0 && archive > 0 {
+		ratio := float64(archive) / float64(raw)
+		if p.operation == "compression" {
+			saved := raw - archive
+			fmt.Fprintf(stderrWriter, " archive=%s raw=%s ratio=%.3f saved=%s (%.1f%%)", formatBytes(archive), formatBytes(raw), ratio, formatBytes(saved), float64(saved)*100/float64(raw))
+		} else {
+			fmt.Fprintf(stderrWriter, " archive-read=%s restored=%s expansion=%.3fx", formatBytes(archive), formatBytes(raw), float64(raw)/float64(archive))
+		}
+	}
+	fmt.Fprintln(stderrWriter)
+}
+
+var stderrWriter io.Writer = os.Stderr
+
+type countingReader struct {
+	reader io.Reader
+	count  *atomic.Int64
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.count.Add(int64(n))
+	return n, err
+}
+
+type countingWriter struct {
+	writer io.Writer
+	count  *atomic.Int64
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	n, err := w.writer.Write(p)
+	w.count.Add(int64(n))
+	return n, err
+}
+
+func formatBytes(n int64) string {
+	const unit = int64(1024)
+	if n > -unit && n < unit {
+		return fmt.Sprintf("%dB", n)
+	}
+	units := []string{"KiB", "MiB", "GiB", "TiB", "PiB"}
+	value := float64(n)
+	for _, suffix := range units {
+		value /= 1024
+		if value > -1024 && value < 1024 {
+			return fmt.Sprintf("%.2f%s", value, suffix)
+		}
+	}
+	return fmt.Sprintf("%.2fEiB", value/1024)
+}
+
+func readerSize(r io.Reader) int64 {
+	if sized, ok := r.(interface{ Size() int64 }); ok {
+		return sized.Size()
+	}
+	if f, ok := r.(*os.File); ok {
+		if st, err := f.Stat(); err == nil {
+			return st.Size()
+		}
+	}
+	return -1
+}
+
+func safeCompressionUploadEstimate(inputSize int64) int64 {
+	if inputSize < 0 || inputSize > (int64(^uint64(0)>>1)-(64<<20))/2 {
+		return 0
+	}
+	// Twice the original size plus metadata headroom is deliberately conservative.
+	return inputSize*2 + (64 << 20)
+}

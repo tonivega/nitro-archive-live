@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -16,38 +17,79 @@ import (
 	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
-type root struct { fs.Inode; archive *nar.Reader }
-type archiveFile struct { fs.Inode; archive *nar.Reader }
+type callStats struct {
+	getattr atomic.Uint64
+	open    atomic.Uint64
+	read    atomic.Uint64
+	bytes   atomic.Uint64
+	errors  atomic.Uint64
+}
+
+type root struct { fs.Inode; archive *nar.Reader; stats *callStats }
+type archiveFile struct { fs.Inode; archive *nar.Reader; stats *callStats }
 
 func (r *root) OnAdd(ctx context.Context) {
-	child := r.NewPersistentInode(ctx, &archiveFile{archive: r.archive}, fs.StableAttr{Mode: syscall.S_IFREG, Ino: 2})
+	child := r.NewPersistentInode(ctx, &archiveFile{archive: r.archive, stats: r.stats}, fs.StableAttr{Mode: syscall.S_IFREG, Ino: 2})
 	r.AddChild("data", child, false)
 }
 func (f *archiveFile) Getattr(ctx context.Context, handle fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	f.stats.getattr.Add(1)
 	out.Mode = syscall.S_IFREG | 0444
 	out.Size = uint64(f.archive.Size())
 	return 0
 }
 func (f *archiveFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
-	if flags&(syscall.O_WRONLY|syscall.O_RDWR) != 0 { return nil, 0, syscall.EROFS }
+	f.stats.open.Add(1)
+	if flags&(syscall.O_WRONLY|syscall.O_RDWR) != 0 { f.stats.errors.Add(1); return nil, 0, syscall.EROFS }
 	return nil, fuse.FOPEN_KEEP_CACHE, 0
 }
 func (f *archiveFile) Read(ctx context.Context, handle fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	f.stats.read.Add(1)
 	n, err := f.archive.ReadAt(dest, off)
-	if err != nil && err != io.EOF { return nil, syscall.EIO }
+	f.stats.bytes.Add(uint64(n))
+	if err != nil && err != io.EOF { f.stats.errors.Add(1); return nil, syscall.EIO }
 	return fuse.ReadResultData(dest[:n]), 0
 }
 
 const unmountTimeout = 5 * time.Second
 
 func Run(archive *nar.Reader, mountPoint string) error {
-	server, err := fs.Mount(mountPoint, &root{archive: archive}, &fs.Options{MountOptions: fuse.MountOptions{
+	return RunWithLogger(archive, mountPoint, nil)
+}
+
+func RunWithLogger(archive *nar.Reader, mountPoint string, logger func(string, ...any)) error {
+	stats := &callStats{}
+	server, err := fs.Mount(mountPoint, &root{archive: archive, stats: stats}, &fs.Options{MountOptions: fuse.MountOptions{
 		AllowOther: true,
 		Options:    []string{"ro"},
 		Name:       "nitroarchive",
 		FsName:     "nitrobutton-archive-remote",
 	}})
 	if err != nil { return err }
+
+	stopStats := make(chan struct{})
+	if logger != nil {
+		go func() {
+			ticker := time.NewTicker(10 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					r := archive.Stats()
+					logger("FUSE stats: getattr=%d open=%d read=%d bytes=%d errors=%d archive_reads=%d block_loads=%d cache_hits=%d", stats.getattr.Load(), stats.open.Load(), stats.read.Load(), stats.bytes.Load(), stats.errors.Load(), r.ReadCalls, r.BlockLoads, r.CacheHits)
+				case <-stopStats:
+					return
+				}
+			}
+		}()
+	}
+	defer func() {
+		close(stopStats)
+		if logger != nil {
+			r := archive.Stats()
+			logger("FUSE final stats: getattr=%d open=%d read=%d bytes=%d errors=%d archive_reads=%d block_loads=%d cache_hits=%d", stats.getattr.Load(), stats.open.Load(), stats.read.Load(), stats.bytes.Load(), stats.errors.Load(), r.ReadCalls, r.BlockLoads, r.CacheHits)
+		}
+	}()
 
 	stopped := make(chan struct{})
 	go func() {
