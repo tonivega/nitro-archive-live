@@ -1,0 +1,491 @@
+// Package nar implements the NitroArchive streaming, seekable archive format.
+package nar
+
+import (
+	"bufio"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"sort"
+	"sync"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+const (
+	headerSize = 64
+	recordSize = 32
+	footerSize = 24
+	version    = 1
+	recBlock   = 1
+	recIndex   = 2
+	flagAESGCM = 1
+)
+
+var (
+	headerMagic = [8]byte{'N', 'I', 'T', 'R', 'O', 'A', 'R', '1'}
+	footerMagic = [8]byte{'N', 'A', 'R', 'F', 'O', 'O', 'T', '1'}
+)
+
+type Options struct {
+	BlockSize          int
+	CheckpointInterval int64
+	Key                []byte
+}
+
+type entry struct {
+	RawOffset    uint64
+	RecordOffset uint64
+	RawLength    uint32
+	PayloadLength uint32
+	Sequence     uint64
+}
+
+type Writer struct {
+	out        io.Writer
+	enc        *zstd.Encoder
+	aead       cipher.AEAD
+	nonce      [4]byte
+	blockSize  int
+	checkpoint int64
+	nextIndex  int64
+	offset     uint64
+	rawOffset  uint64
+	sequence   uint64
+	entries    []entry
+	closed     bool
+}
+
+func NewWriter(out io.Writer, opt Options) (*Writer, error) {
+	if opt.BlockSize <= 0 {
+		opt.BlockSize = 4 << 20
+	}
+	if opt.CheckpointInterval <= 0 {
+		opt.CheckpointInterval = 250 << 20
+	}
+	if opt.BlockSize > int(^uint32(0)) {
+		return nil, errors.New("block size exceeds format limit")
+	}
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBestCompression), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		return nil, err
+	}
+	w := &Writer{out: out, enc: enc, blockSize: opt.BlockSize, checkpoint: opt.CheckpointInterval, nextIndex: opt.CheckpointInterval}
+	if len(opt.Key) != 0 {
+		if len(opt.Key) != 32 {
+			enc.Close()
+			return nil, errors.New("AES-256 key must contain exactly 32 bytes")
+		}
+		block, err := aes.NewCipher(opt.Key)
+		if err != nil {
+			enc.Close()
+			return nil, err
+		}
+		w.aead, err = cipher.NewGCM(block)
+		if err != nil {
+			enc.Close()
+			return nil, err
+		}
+		if _, err = io.ReadFull(rand.Reader, w.nonce[:]); err != nil {
+			enc.Close()
+			return nil, err
+		}
+	}
+	h := make([]byte, headerSize)
+	copy(h, headerMagic[:])
+	binary.LittleEndian.PutUint16(h[8:10], version)
+	if w.aead != nil {
+		binary.LittleEndian.PutUint16(h[10:12], flagAESGCM)
+	}
+	binary.LittleEndian.PutUint32(h[12:16], uint32(opt.BlockSize))
+	binary.LittleEndian.PutUint64(h[16:24], uint64(opt.CheckpointInterval))
+	copy(h[24:28], w.nonce[:])
+	binary.LittleEndian.PutUint32(h[60:64], crc32.ChecksumIEEE(h[:60]))
+	if err := w.write(h); err != nil {
+		enc.Close()
+		return nil, err
+	}
+	return w, nil
+}
+
+func (w *Writer) write(p []byte) error {
+	n, err := w.out.Write(p)
+	w.offset += uint64(n)
+	if err == nil && n != len(p) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+func (w *Writer) nonceFor(seq uint64) []byte {
+	n := make([]byte, 12)
+	copy(n, w.nonce[:])
+	binary.LittleEndian.PutUint64(n[4:], seq)
+	return n
+}
+
+func makeRecordHeader(kind byte, seq, rawOffset uint64, rawLength, payloadLength uint32) []byte {
+	h := make([]byte, recordSize)
+	h[0] = kind
+	binary.LittleEndian.PutUint64(h[4:12], seq)
+	binary.LittleEndian.PutUint64(h[12:20], rawOffset)
+	binary.LittleEndian.PutUint32(h[20:24], rawLength)
+	binary.LittleEndian.PutUint32(h[24:28], payloadLength)
+	binary.LittleEndian.PutUint32(h[28:32], crc32.ChecksumIEEE(h[:28]))
+	return h
+}
+
+func (w *Writer) writeRecord(kind byte, rawOffset uint64, rawLength uint32, plain []byte) (entry, error) {
+	seq := w.sequence
+	w.sequence++
+	payloadLength := len(plain)
+	if w.aead != nil {
+		payloadLength += w.aead.Overhead()
+	}
+	if uint64(payloadLength) > uint64(^uint32(0)) {
+		return entry{}, errors.New("record payload exceeds format limit")
+	}
+	h := makeRecordHeader(kind, seq, rawOffset, rawLength, uint32(payloadLength))
+	payload := plain
+	if w.aead != nil {
+		payload = w.aead.Seal(nil, w.nonceFor(seq), plain, h)
+	}
+	e := entry{RawOffset: rawOffset, RecordOffset: w.offset, RawLength: rawLength, PayloadLength: uint32(payloadLength), Sequence: seq}
+	if err := w.write(h); err != nil {
+		return entry{}, err
+	}
+	if err := w.write(payload); err != nil {
+		return entry{}, err
+	}
+	return e, nil
+}
+
+func (w *Writer) writeIndex() (uint64, uint64, error) {
+	payload := make([]byte, 8+len(w.entries)*32)
+	binary.LittleEndian.PutUint64(payload[:8], uint64(len(w.entries)))
+	for i, e := range w.entries {
+		p := payload[8+i*32:]
+		binary.LittleEndian.PutUint64(p[0:8], e.RawOffset)
+		binary.LittleEndian.PutUint64(p[8:16], e.RecordOffset)
+		binary.LittleEndian.PutUint32(p[16:20], e.RawLength)
+		binary.LittleEndian.PutUint32(p[20:24], e.PayloadLength)
+		binary.LittleEndian.PutUint64(p[24:32], e.Sequence)
+	}
+	start := w.offset
+	_, err := w.writeRecord(recIndex, w.rawOffset, 0, payload)
+	return start, w.offset - start, err
+}
+
+// Copy reads input incrementally, emits independently compressed blocks and periodically emits complete index snapshots.
+func (w *Writer) Copy(in io.Reader) (int64, error) {
+	buf := make([]byte, w.blockSize)
+	var total int64
+	for {
+		n, err := io.ReadFull(in, buf)
+		if n > 0 {
+			compressed := w.enc.EncodeAll(buf[:n], nil)
+			e, writeErr := w.writeRecord(recBlock, w.rawOffset, uint32(n), compressed)
+			if writeErr != nil {
+				return total, writeErr
+			}
+			w.entries = append(w.entries, e)
+			w.rawOffset += uint64(n)
+			total += int64(n)
+			if int64(w.rawOffset) >= w.nextIndex {
+				if _, _, writeErr = w.writeIndex(); writeErr != nil {
+					return total, writeErr
+				}
+				for w.nextIndex <= int64(w.rawOffset) {
+					w.nextIndex += w.checkpoint
+				}
+			}
+		}
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return total, nil
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+}
+
+func (w *Writer) Close() error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	defer w.enc.Close()
+	indexOffset, indexLength, err := w.writeIndex()
+	if err != nil {
+		return err
+	}
+	f := make([]byte, footerSize)
+	copy(f, footerMagic[:])
+	binary.LittleEndian.PutUint64(f[8:16], indexOffset)
+	binary.LittleEndian.PutUint64(f[16:24], indexLength)
+	return w.write(f)
+}
+
+type format struct {
+	aead  cipher.AEAD
+	nonce [4]byte
+}
+
+func parseHeader(h, key []byte) (format, error) {
+	var f format
+	if len(h) != headerSize || string(h[:8]) != string(headerMagic[:]) {
+		return f, errors.New("not a NitroArchive file")
+	}
+	if binary.LittleEndian.Uint16(h[8:10]) != version {
+		return f, errors.New("unsupported NitroArchive version")
+	}
+	if crc32.ChecksumIEEE(h[:60]) != binary.LittleEndian.Uint32(h[60:64]) {
+		return f, errors.New("damaged archive header")
+	}
+	copy(f.nonce[:], h[24:28])
+	if binary.LittleEndian.Uint16(h[10:12])&flagAESGCM != 0 {
+		if len(key) != 32 {
+			return f, errors.New("archive is encrypted; provide a 32-byte AES-256 key")
+		}
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return f, err
+		}
+		f.aead, err = cipher.NewGCM(block)
+		if err != nil {
+			return f, err
+		}
+	}
+	return f, nil
+}
+
+func (f format) open(h, payload []byte) ([]byte, error) {
+	if f.aead == nil {
+		return payload, nil
+	}
+	seq := binary.LittleEndian.Uint64(h[4:12])
+	n := make([]byte, 12)
+	copy(n, f.nonce[:])
+	binary.LittleEndian.PutUint64(n[4:], seq)
+	return f.aead.Open(nil, n, payload, h)
+}
+
+func validateRecordHeader(h []byte) error {
+	if len(h) != recordSize || crc32.ChecksumIEEE(h[:28]) != binary.LittleEndian.Uint32(h[28:32]) {
+		return errors.New("damaged record header")
+	}
+	return nil
+}
+
+// Decode streams all complete data blocks to out. A truncated tail is ignored so complete blocks remain recoverable.
+func Decode(in io.Reader, out io.Writer, key []byte) error {
+	br := bufio.NewReader(in)
+	h := make([]byte, headerSize)
+	if _, err := io.ReadFull(br, h); err != nil {
+		return err
+	}
+	f, err := parseHeader(h, key)
+	if err != nil {
+		return err
+	}
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return err
+	}
+	defer dec.Close()
+	for {
+		prefix, err := br.Peek(8)
+		if err == io.EOF || err == bufio.ErrBufferFull || err == io.ErrUnexpectedEOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if string(prefix) == string(footerMagic[:]) {
+			return nil
+		}
+		rh := make([]byte, recordSize)
+		if _, err = io.ReadFull(br, rh); err == io.EOF || err == io.ErrUnexpectedEOF {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if err = validateRecordHeader(rh); err != nil {
+			return err
+		}
+		payload := make([]byte, binary.LittleEndian.Uint32(rh[24:28]))
+		if _, err = io.ReadFull(br, payload); err == io.EOF || err == io.ErrUnexpectedEOF {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		plain, err := f.open(rh, payload)
+		if err != nil {
+			return fmt.Errorf("decrypt record: %w", err)
+		}
+		if rh[0] != recBlock {
+			continue
+		}
+		raw, err := dec.DecodeAll(plain, nil)
+		if err != nil {
+			return fmt.Errorf("decompress block: %w", err)
+		}
+		if len(raw) != int(binary.LittleEndian.Uint32(rh[20:24])) {
+			return errors.New("decompressed block has an invalid length")
+		}
+		if _, err = out.Write(raw); err != nil {
+			return err
+		}
+	}
+}
+
+type Reader struct {
+	source io.ReaderAt
+	format format
+	dec    *zstd.Decoder
+	blocks []entry
+	size   int64
+	mu     sync.Mutex
+	cached int
+	data   []byte
+}
+
+func Open(source io.ReaderAt, size int64, key []byte) (*Reader, error) {
+	if size < headerSize+footerSize {
+		return nil, errors.New("archive is too short")
+	}
+	h := make([]byte, headerSize)
+	if _, err := source.ReadAt(h, 0); err != nil {
+		return nil, err
+	}
+	f, err := parseHeader(h, key)
+	if err != nil {
+		return nil, err
+	}
+	footer := make([]byte, footerSize)
+	if _, err = source.ReadAt(footer, size-footerSize); err != nil {
+		return nil, err
+	}
+	if string(footer[:8]) != string(footerMagic[:]) {
+		return nil, errors.New("complete final index is unavailable")
+	}
+	indexOffset := binary.LittleEndian.Uint64(footer[8:16])
+	indexLength := binary.LittleEndian.Uint64(footer[16:24])
+	if indexLength < recordSize || indexOffset+indexLength > uint64(size-footerSize) {
+		return nil, errors.New("invalid final index location")
+	}
+	rh := make([]byte, recordSize)
+	if _, err = source.ReadAt(rh, int64(indexOffset)); err != nil {
+		return nil, err
+	}
+	if err = validateRecordHeader(rh); err != nil || rh[0] != recIndex {
+		return nil, errors.New("invalid final index record")
+	}
+	payloadLength := binary.LittleEndian.Uint32(rh[24:28])
+	if uint64(recordSize)+uint64(payloadLength) != indexLength {
+		return nil, errors.New("invalid final index length")
+	}
+	payload := make([]byte, payloadLength)
+	if _, err = source.ReadAt(payload, int64(indexOffset)+recordSize); err != nil {
+		return nil, err
+	}
+	payload, err = f.open(rh, payload)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt index: %w", err)
+	}
+	if len(payload) < 8 {
+		return nil, errors.New("invalid index")
+	}
+	count := binary.LittleEndian.Uint64(payload[:8])
+	if count > uint64((len(payload)-8)/32) || 8+count*32 != uint64(len(payload)) {
+		return nil, errors.New("invalid index entries")
+	}
+	blocks := make([]entry, int(count))
+	var rawSize uint64
+	for i := range blocks {
+		p := payload[8+i*32:]
+		blocks[i] = entry{
+			RawOffset: binary.LittleEndian.Uint64(p[0:8]), RecordOffset: binary.LittleEndian.Uint64(p[8:16]),
+			RawLength: binary.LittleEndian.Uint32(p[16:20]), PayloadLength: binary.LittleEndian.Uint32(p[20:24]), Sequence: binary.LittleEndian.Uint64(p[24:32]),
+		}
+		if blocks[i].RawOffset+uint64(blocks[i].RawLength) > rawSize {
+			rawSize = blocks[i].RawOffset + uint64(blocks[i].RawLength)
+		}
+	}
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return nil, err
+	}
+	return &Reader{source: source, format: f, dec: dec, blocks: blocks, size: int64(rawSize), cached: -1}, nil
+}
+
+func (r *Reader) Size() int64 { return r.size }
+func (r *Reader) Close() error { r.dec.Close(); return nil }
+
+func (r *Reader) load(i int) ([]byte, error) {
+	if r.cached == i {
+		return r.data, nil
+	}
+	e := r.blocks[i]
+	rh := make([]byte, recordSize)
+	if _, err := r.source.ReadAt(rh, int64(e.RecordOffset)); err != nil {
+		return nil, err
+	}
+	if err := validateRecordHeader(rh); err != nil {
+		return nil, err
+	}
+	if rh[0] != recBlock || binary.LittleEndian.Uint64(rh[4:12]) != e.Sequence || binary.LittleEndian.Uint32(rh[24:28]) != e.PayloadLength {
+		return nil, errors.New("block does not match index")
+	}
+	payload := make([]byte, e.PayloadLength)
+	if _, err := r.source.ReadAt(payload, int64(e.RecordOffset)+recordSize); err != nil {
+		return nil, err
+	}
+	plain, err := r.format.open(rh, payload)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := r.dec.DecodeAll(plain, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) != int(e.RawLength) {
+		return nil, errors.New("invalid block length")
+	}
+	r.cached, r.data = i, raw
+	return raw, nil
+}
+
+func (r *Reader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("negative offset")
+	}
+	if off >= r.size {
+		return 0, io.EOF
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	total := 0
+	for len(p) > 0 && off < r.size {
+		i := sort.Search(len(r.blocks), func(i int) bool { return r.blocks[i].RawOffset+uint64(r.blocks[i].RawLength) > uint64(off) })
+		if i == len(r.blocks) || uint64(off) < r.blocks[i].RawOffset {
+			return total, errors.New("archive index contains a gap")
+		}
+		data, err := r.load(i)
+		if err != nil {
+			return total, err
+		}
+		inside := int(uint64(off) - r.blocks[i].RawOffset)
+		n := copy(p, data[inside:])
+		p, off, total = p[n:], off+int64(n), total+n
+	}
+	if len(p) != 0 {
+		return total, io.EOF
+	}
+	return total, nil
+}
