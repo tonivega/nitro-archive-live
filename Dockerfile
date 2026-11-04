@@ -13,7 +13,7 @@ ARG TARGETARCH
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags="-s -w" -o /out/nitroarchive ./cmd/nitroarchive
+    go build -trimpath -ldflags="-s -w" -o /out/nitro-archive-live ./cmd/nitro-archive-live
 
 FROM scratch AS artifact
-COPY --from=build /out/nitroarchive /nitroarchive
+COPY --from=build /out/nitro-archive-live /nitro-archive-live

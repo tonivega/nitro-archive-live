@@ -11,17 +11,17 @@ import (
 	"os"
 	"strings"
 
-	appconfig "archive-remote.nitrobutton.com/nitroarchive/internal/config"
-	"archive-remote.nitrobutton.com/nitroarchive/internal/mount"
-	"archive-remote.nitrobutton.com/nitroarchive/internal/nar"
-	"archive-remote.nitrobutton.com/nitroarchive/internal/remote"
+	appconfig "archive-remote.nitrobutton.com/nitro-archive-live/internal/config"
+	"archive-remote.nitrobutton.com/nitro-archive-live/internal/mount"
+	"archive-remote.nitrobutton.com/nitro-archive-live/internal/nar"
+	"archive-remote.nitrobutton.com/nitro-archive-live/internal/remote"
 )
 
 const programVersion = "0.9"
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "nitroarchive:", err)
+		fmt.Fprintln(os.Stderr, "nitro-archive-live:", err)
 		os.Exit(1)
 	}
 }
@@ -45,8 +45,8 @@ func run() error {
 	flag.Int64Var(&checkpoint, "checkpoint", cfg.Checkpoint, "uncompressed bytes between index snapshots")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
-		fmt.Fprintf(out, "NitroArchive version %s\n\n", programVersion)
-		fmt.Fprintf(out, "Usage: nitroarchive [options]\n       nitroarchive --fuse SOURCE MOUNT_POINT\n\nOptions:\n")
+		fmt.Fprintf(out, "nitro-archive-live version %s\n\n", programVersion)
+		fmt.Fprintf(out, "Usage: nitro-archive-live [options]\n       nitro-archive-live --fuse SOURCE MOUNT_POINT\n\nOptions:\n")
 		flag.PrintDefaults()
 		fmt.Fprintln(out, "\nQuestions or feedback: toni@nitrobutton.com")
 		fmt.Fprintln(out, "Support us: https://nitrobutton.com")
@@ -54,7 +54,7 @@ func run() error {
 	flag.Parse()
 	logVerbose := func(format string, args ...any) {
 		if verbose {
-			fmt.Fprintf(os.Stderr, "nitroarchive: "+format+"\n", args...)
+			fmt.Fprintf(os.Stderr, "nitro-archive-live: "+format+"\n", args...)
 		}
 	}
 	logVerbose("version %s", programVersion)
@@ -75,7 +75,7 @@ func run() error {
 	if err != nil { return err }
 	if fuseMode {
 		if compress || decompress { return errors.New("--fuse cannot be combined with -c or -d") }
-		if flag.NArg() != 2 { return errors.New("usage: nitroarchive --fuse SOURCE MOUNT_POINT") }
+		if flag.NArg() != 2 { return errors.New("usage: nitro-archive-live --fuse SOURCE MOUNT_POINT") }
 		logVerbose("opening archive source %q", flag.Arg(0))
 		source, err := remote.OpenWithConfig(context.Background(), flag.Arg(0), cfg)
 		if err != nil { return err }

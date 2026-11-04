@@ -13,7 +13,7 @@ import (
 	"strings"
 	"sync"
 
-	appconfig "archive-remote.nitrobutton.com/nitroarchive/internal/config"
+	appconfig "archive-remote.nitrobutton.com/nitro-archive-live/internal/config"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"

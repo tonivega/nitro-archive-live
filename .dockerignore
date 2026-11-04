@@ -4,7 +4,7 @@ Dockerfile
 README.md
 
 dist/
-nitroarchive
+nitro-archive-live
 *.nar
 *.test
 *.out

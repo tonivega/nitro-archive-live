@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"archive-remote.nitrobutton.com/nitroarchive/internal/nar"
+	"archive-remote.nitrobutton.com/nitro-archive-live/internal/nar"
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 )
@@ -62,8 +62,8 @@ func RunWithLogger(archive *nar.Reader, mountPoint string, logger func(string, .
 	server, err := fs.Mount(mountPoint, &root{archive: archive, stats: stats}, &fs.Options{MountOptions: fuse.MountOptions{
 		AllowOther: true,
 		Options:    []string{"ro"},
-		Name:       "nitroarchive",
-		FsName:     "nitrobutton-archive-remote",
+		Name:       "nitro-archive-live",
+		FsName:     "nitro-archive-live",
 	}})
 	if err != nil { return err }
 

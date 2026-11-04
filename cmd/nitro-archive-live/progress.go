@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"archive-remote.nitrobutton.com/nitroarchive/internal/nar"
+	"archive-remote.nitrobutton.com/nitro-archive-live/internal/nar"
 )
 
 const progressInterval = 5 * time.Second
@@ -100,7 +100,7 @@ func (p *operationProgress) report(final bool) {
 	if final {
 		label = "summary"
 	}
-	fmt.Fprintf(stderrWriter, "nitroarchive: %s %s%s elapsed=%s input=%s output=%s rate=%s/s eta=%s blocks=%d indexes=%d",
+	fmt.Fprintf(stderrWriter, "nitro-archive-live: %s %s%s elapsed=%s input=%s output=%s rate=%s/s eta=%s blocks=%d indexes=%d",
 		p.operation, label, percent, elapsed.Round(time.Millisecond), formatBytes(in), formatBytes(out), formatBytes(int64(float64(in)/elapsed.Seconds())), eta, p.blocks.Load(), p.indexes.Load())
 	workers := p.compressionWorkers.Load()
 	if workers > 0 {

@@ -1,4 +1,4 @@
-module archive-remote.nitrobutton.com/nitroarchive
+module archive-remote.nitrobutton.com/nitro-archive-live
 
 go 1.23
 

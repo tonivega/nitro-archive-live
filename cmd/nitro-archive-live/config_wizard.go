@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
-	appconfig "archive-remote.nitrobutton.com/nitroarchive/internal/config"
-	"archive-remote.nitrobutton.com/nitroarchive/internal/remote"
+	appconfig "archive-remote.nitrobutton.com/nitro-archive-live/internal/config"
+	"archive-remote.nitrobutton.com/nitro-archive-live/internal/remote"
 )
 
 type configPrompter struct {
@@ -79,7 +79,7 @@ func (p configPrompter) boolean(label string, current bool) (bool, error) {
 
 func runConfigWizard(cfg appconfig.Config, in io.Reader, out io.Writer) error {
 	p := configPrompter{in: bufio.NewReader(in), out: out}
-	fmt.Fprintln(out, "NitroArchive configuration wizard")
+	fmt.Fprintln(out, "nitro-archive-live configuration wizard")
 	fmt.Fprintln(out, "Press Enter to keep the current value. The configuration is stored in ~/.nitroarchiverc.")
 	var err error
 	if cfg.BlockSize, err = p.integer("Default block size in bytes", cfg.BlockSize); err != nil { return err }

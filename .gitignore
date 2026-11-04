@@ -1,5 +1,5 @@
 # Build and test outputs
-/nitroarchive
+/nitro-archive-live
 /dist/
 *.test
 *.out
