@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -25,6 +27,11 @@ const (
 	recBlock   = 1
 	recIndex   = 2
 	flagAESGCM = 1
+
+	// Each block encoder uses two internal Zstandard threads. The block worker
+	// count is derived from GOMAXPROCS so the combined pipeline uses the
+	// processor resources available to this process without needless oversubscription.
+	compressionThreads = 2
 )
 
 var (
@@ -33,10 +40,15 @@ var (
 )
 
 type Progress struct {
-	RawBytes     uint64
-	ArchiveBytes uint64
-	Blocks       uint64
-	Indexes      uint64
+	RawBytes          uint64
+	ArchiveBytes      uint64
+	Blocks            uint64
+	Indexes           uint64
+	CompressionWorkers   uint64
+	CompressionThreads   uint64
+	CompressionActive    uint64
+	CompressionQueued    uint64
+	CompressionCompleted uint64
 }
 
 type Options struct {
@@ -56,7 +68,8 @@ type entry struct {
 
 type Writer struct {
 	out        io.Writer
-	enc        *zstd.Encoder
+	encoders   []*zstd.Encoder
+	workers    int
 	aead       cipher.AEAD
 	nonce      [4]byte
 	blockSize  int
@@ -69,6 +82,26 @@ type Writer struct {
 	indexes    uint64
 	progress   func(Progress)
 	closed     bool
+
+	progressMu          sync.Mutex
+	progressRaw         atomic.Uint64
+	progressArchive     atomic.Uint64
+	progressBlocks      atomic.Uint64
+	progressIndexes     atomic.Uint64
+	compressionActive   atomic.Uint64
+	compressionQueued   atomic.Uint64
+	compressionCompleted atomic.Uint64
+}
+
+// CompressionParallelism returns the block worker count and the number of
+// internal Zstandard threads used by each worker for the current process.
+func CompressionParallelism() (workers, threads int) {
+	processors := runtime.GOMAXPROCS(0)
+	workers = (processors + compressionThreads - 1) / compressionThreads
+	if workers < 1 {
+		workers = 1
+	}
+	return workers, compressionThreads
 }
 
 func NewWriter(out io.Writer, opt Options) (*Writer, error) {
@@ -81,28 +114,34 @@ func NewWriter(out io.Writer, opt Options) (*Writer, error) {
 	if opt.BlockSize > int(^uint32(0)) {
 		return nil, errors.New("block size exceeds format limit")
 	}
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBestCompression), zstd.WithEncoderConcurrency(1))
-	if err != nil {
-		return nil, err
+	workers, _ := CompressionParallelism()
+	w := &Writer{out: out, workers: workers, blockSize: opt.BlockSize, checkpoint: opt.CheckpointInterval, nextIndex: opt.CheckpointInterval, progress: opt.Progress}
+	w.encoders = make([]*zstd.Encoder, workers)
+	for i := range w.encoders {
+		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBestCompression), zstd.WithEncoderConcurrency(compressionThreads))
+		if err != nil {
+			w.closeEncoders()
+			return nil, err
+		}
+		w.encoders[i] = enc
 	}
-	w := &Writer{out: out, enc: enc, blockSize: opt.BlockSize, checkpoint: opt.CheckpointInterval, nextIndex: opt.CheckpointInterval, progress: opt.Progress}
 	if len(opt.Key) != 0 {
 		if len(opt.Key) != 32 {
-			enc.Close()
+			w.closeEncoders()
 			return nil, errors.New("AES-256 key must contain exactly 32 bytes")
 		}
 		block, err := aes.NewCipher(opt.Key)
 		if err != nil {
-			enc.Close()
+			w.closeEncoders()
 			return nil, err
 		}
 		w.aead, err = cipher.NewGCM(block)
 		if err != nil {
-			enc.Close()
+			w.closeEncoders()
 			return nil, err
 		}
 		if _, err = io.ReadFull(rand.Reader, w.nonce[:]); err != nil {
-			enc.Close()
+			w.closeEncoders()
 			return nil, err
 		}
 	}
@@ -117,15 +156,26 @@ func NewWriter(out io.Writer, opt Options) (*Writer, error) {
 	copy(h[24:28], w.nonce[:])
 	binary.LittleEndian.PutUint32(h[60:64], crc32.ChecksumIEEE(h[:60]))
 	if err := w.write(h); err != nil {
-		enc.Close()
+		w.closeEncoders()
 		return nil, err
 	}
+	w.reportProgress()
 	return w, nil
+}
+
+func (w *Writer) closeEncoders() {
+	for i, enc := range w.encoders {
+		if enc != nil {
+			enc.Close()
+			w.encoders[i] = nil
+		}
+	}
 }
 
 func (w *Writer) write(p []byte) error {
 	n, err := w.out.Write(p)
 	w.offset += uint64(n)
+	w.progressArchive.Store(w.offset)
 	if err == nil && n != len(p) {
 		return io.ErrShortWrite
 	}
@@ -176,9 +226,18 @@ func (w *Writer) writeRecord(kind byte, rawOffset uint64, rawLength uint32, plai
 }
 
 func (w *Writer) reportProgress() {
-	if w.progress != nil {
-		w.progress(Progress{RawBytes: w.rawOffset, ArchiveBytes: w.offset, Blocks: uint64(len(w.entries)), Indexes: w.indexes})
+	if w.progress == nil {
+		return
 	}
+	w.progressMu.Lock()
+	defer w.progressMu.Unlock()
+	w.progress(Progress{
+		RawBytes: w.progressRaw.Load(), ArchiveBytes: w.progressArchive.Load(),
+		Blocks: w.progressBlocks.Load(), Indexes: w.progressIndexes.Load(),
+		CompressionWorkers: uint64(w.workers), CompressionThreads: compressionThreads,
+		CompressionActive: w.compressionActive.Load(), CompressionQueued: w.compressionQueued.Load(),
+		CompressionCompleted: w.compressionCompleted.Load(),
+	})
 }
 
 func (w *Writer) writeIndex() (uint64, uint64, error) {
@@ -196,43 +255,125 @@ func (w *Writer) writeIndex() (uint64, uint64, error) {
 	_, err := w.writeRecord(recIndex, w.rawOffset, 0, payload)
 	if err == nil {
 		w.indexes++
+		w.progressIndexes.Store(w.indexes)
 		w.reportProgress()
 	}
 	return start, w.offset - start, err
 }
 
-// Copy reads input incrementally, emits independently compressed blocks and periodically emits complete index snapshots.
+// Copy reads input incrementally, compresses independent blocks concurrently,
+// emits them in original input order, and periodically emits complete index snapshots.
 func (w *Writer) Copy(in io.Reader) (int64, error) {
-	buf := make([]byte, w.blockSize)
+	type compressionJob struct {
+		order     uint64
+		rawOffset uint64
+		data      []byte
+	}
+	type compressionResult struct {
+		order      uint64
+		rawOffset  uint64
+		rawLength  uint32
+		compressed []byte
+	}
+
+	window := w.workers * 2
+	if window < 2 {
+		window = 2
+	}
+	jobs := make(chan compressionJob, window)
+	results := make(chan compressionResult, window)
+	var workers sync.WaitGroup
+	for _, encoder := range w.encoders {
+		workers.Add(1)
+		go func(enc *zstd.Encoder) {
+			defer workers.Done()
+			for job := range jobs {
+				w.compressionQueued.Add(^uint64(0))
+				w.compressionActive.Add(1)
+				w.reportProgress()
+				compressed := enc.EncodeAll(job.data, nil)
+				w.compressionActive.Add(^uint64(0))
+				w.compressionCompleted.Add(1)
+				w.reportProgress()
+				results <- compressionResult{order: job.order, rawOffset: job.rawOffset, rawLength: uint32(len(job.data)), compressed: compressed}
+			}
+		}(encoder)
+	}
+
+	stopWorkers := func() {
+		close(jobs)
+		workers.Wait()
+	}
+	pending := make(map[uint64]compressionResult, window)
 	var total int64
-	for {
-		n, err := io.ReadFull(in, buf)
-		if n > 0 {
-			compressed := w.enc.EncodeAll(buf[:n], nil)
-			e, writeErr := w.writeRecord(recBlock, w.rawOffset, uint32(n), compressed)
-			if writeErr != nil {
-				return total, writeErr
+	var submitOffset uint64
+	var submitted, next uint64
+	inFlight := 0
+	inputDone := false
+	var inputErr error
+
+	for !inputDone || inFlight > 0 {
+		for !inputDone && inFlight < window {
+			data := make([]byte, w.blockSize)
+			n, err := io.ReadFull(in, data)
+			if n > 0 {
+				data = data[:n]
+				job := compressionJob{order: submitted, rawOffset: submitOffset, data: data}
+				w.compressionQueued.Add(1)
+				jobs <- job
+				w.reportProgress()
+				submitted++
+				submitOffset += uint64(n)
+				inFlight++
+			}
+			if err != nil {
+				inputDone = true
+				if err != io.EOF && err != io.ErrUnexpectedEOF {
+					inputErr = err
+				}
+			}
+		}
+		if inFlight == 0 {
+			break
+		}
+
+		result := <-results
+		inFlight--
+		pending[result.order] = result
+		for {
+			ready, ok := pending[next]
+			if !ok {
+				break
+			}
+			delete(pending, next)
+			e, err := w.writeRecord(recBlock, ready.rawOffset, ready.rawLength, ready.compressed)
+			if err != nil {
+				stopWorkers()
+				return total, err
 			}
 			w.entries = append(w.entries, e)
-			w.rawOffset += uint64(n)
-			total += int64(n)
+			w.rawOffset += uint64(ready.rawLength)
+			total += int64(ready.rawLength)
+			w.progressRaw.Store(w.rawOffset)
+			w.progressBlocks.Store(uint64(len(w.entries)))
 			w.reportProgress()
 			if int64(w.rawOffset) >= w.nextIndex {
-				if _, _, writeErr = w.writeIndex(); writeErr != nil {
-					return total, writeErr
+				if _, _, err = w.writeIndex(); err != nil {
+					stopWorkers()
+					return total, err
 				}
 				for w.nextIndex <= int64(w.rawOffset) {
 					w.nextIndex += w.checkpoint
 				}
 			}
-		}
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			return total, nil
-		}
-		if err != nil {
-			return total, err
+			next++
 		}
 	}
+	stopWorkers()
+	if inputErr != nil {
+		return total, inputErr
+	}
+	return total, nil
 }
 
 func (w *Writer) Close() error {
@@ -240,7 +381,7 @@ func (w *Writer) Close() error {
 		return nil
 	}
 	w.closed = true
-	defer w.enc.Close()
+	defer w.closeEncoders()
 	indexOffset, indexLength, err := w.writeIndex()
 	if err != nil {
 		return err

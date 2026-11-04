@@ -121,6 +121,8 @@ func run() error {
 	ok := false
 	defer func() { if !ok { closeOut() } }()
 	if compress {
+		workers, threads := nar.CompressionParallelism()
+		logVerbose("compression strategy: block_size=%d checkpoint=%d block_workers=%d zstd_threads_per_worker=%d ordered_output=true", blockSize, checkpoint, workers, threads)
 		options := nar.Options{BlockSize: int(blockSize), CheckpointInterval: checkpoint, Key: key}
 		if progress != nil { options.Progress = progress.archiveProgress }
 		w, err := nar.NewWriter(out, options)

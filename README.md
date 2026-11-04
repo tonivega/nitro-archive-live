@@ -6,6 +6,7 @@
 
 - Independent, seekable Zstandard blocks; 4 MiB uncompressed by default.
 - Zstandard's best-compression setting from `klauspost/compress`.
+- Processor-aware parallel block compression with two Zstandard threads per worker and strictly ordered archive output.
 - No temporary files during compression, decompression, remote access, or mounting.
 - Complete incremental index snapshots every 250 MiB by default.
 - A complete final index and fixed-size footer for efficient range lookup.
@@ -54,9 +55,39 @@ Configure block and checkpoint sizes in bytes:
 
     nitroarchive -c -block-size 8388608 -checkpoint 524288000 -i source -o source.nar
 
-Compression remains streaming regardless of these settings. Memory use is approximately one uncompressed block, one compressed block, and the accumulated block index, plus one multipart part for S3 outputs. Index snapshots are copies of the complete block table at that point, allowing a receiver or recovery tool to locate all preceding blocks before the final footer arrives.
+Compression remains streaming regardless of these settings. Blocks are compressed concurrently and held in a bounded pipeline until earlier blocks are ready, so archive records are always written in input order. Each compressor uses two internal Zstandard threads; the number of simultaneous block workers is derived from the processor resources available through Go's `GOMAXPROCS` setting. Memory use includes up to roughly two blocks per compression worker, the accumulated block index, and one multipart part for S3 outputs. Index snapshots are copies of the complete block table at that point, allowing a receiver or recovery tool to locate all preceding blocks before the final footer arrives.
 
-Use `-verbose` to print progress every five seconds. Transfer totals, throughput, completion percentage, ETA when the input size is known, blocks and index snapshots processed, compression ratio, bytes saved, and a final strategy summary are written to stderr. In FUSE mode, verbose output reports internal getattr, open, read, cache-hit, block-load, byte, and error counters every ten seconds and when the mount stops.
+Compression pipeline:
+
+    Input byte stream
+           |
+           v
+    +-------------------+
+    | Split into blocks |
+    +-------------------+
+           |
+           v
+    +---------------------------------------+
+    | Bounded queue                         |
+    |  +----------+ +----------+     +----+ |
+    |  | Worker 1 | | Worker 2 | ... | Wn | |  Zstandard compression
+    |  +----------+ +----------+     +----+ |
+    +---------------------------------------+
+           |
+           v
+    +----------------------------+
+    | Reorder by original block  |
+    +----------------------------+
+           |
+           v
+    [block records] -> [checkpoint indexes] -> [final index] -> [footer]
+           |
+           v
+       .nar output
+
+If encryption is enabled, each compressed block and index payload is encrypted and authenticated before its record is emitted.
+
+Use `-verbose` to print progress every five seconds. Transfer totals, throughput, completion percentage, ETA, blocks and index snapshots processed, compression ratio, bytes saved, and a final strategy summary are written to stderr. ETA is shown as `unknown` when the input size is unavailable and as `0s` once a known-size input is complete. Compression reports also include block-worker count, Zstandard threads per worker, active and queued blocks, compressed and ordered-emitted block totals, and current worker utilization. In FUSE mode, verbose output reports internal getattr, open, read, cache-hit, block-load, byte, and error counters every ten seconds and when the mount stops.
 
 ## Encryption
 

@@ -20,9 +20,14 @@ type operationProgress struct {
 	output    atomic.Int64
 	raw       atomic.Int64
 	archive   atomic.Int64
-	blocks    atomic.Int64
-	indexes   atomic.Int64
-	stop      chan struct{}
+	blocks               atomic.Int64
+	indexes              atomic.Int64
+	compressionWorkers   atomic.Int64
+	compressionThreads   atomic.Int64
+	compressionActive    atomic.Int64
+	compressionQueued    atomic.Int64
+	compressionCompleted atomic.Int64
+	stop                 chan struct{}
 	done      chan struct{}
 }
 
@@ -57,6 +62,11 @@ func (p *operationProgress) archiveProgress(s nar.Progress) {
 	p.archive.Store(int64(s.ArchiveBytes))
 	p.blocks.Store(int64(s.Blocks))
 	p.indexes.Store(int64(s.Indexes))
+	p.compressionWorkers.Store(int64(s.CompressionWorkers))
+	p.compressionThreads.Store(int64(s.CompressionThreads))
+	p.compressionActive.Store(int64(s.CompressionActive))
+	p.compressionQueued.Store(int64(s.CompressionQueued))
+	p.compressionCompleted.Store(int64(s.CompressionCompleted))
 }
 
 func (p *operationProgress) close() {
@@ -72,23 +82,33 @@ func (p *operationProgress) report(final bool) {
 	}
 	in, out := p.input.Load(), p.output.Load()
 	processed := in
-	percent, eta := "", ""
+	percent := ""
+	eta := "unknown"
 	if p.total > 0 {
 		if processed > p.total {
 			processed = p.total
 		}
 		percent = fmt.Sprintf(" %.1f%%", float64(processed)*100/float64(p.total))
-		if processed > 0 && processed < p.total {
+		if processed >= p.total {
+			eta = "0s"
+		} else if processed > 0 {
 			remaining := time.Duration(float64(elapsed) * float64(p.total-processed) / float64(processed))
-			eta = " eta=" + remaining.Round(time.Second).String()
+			eta = remaining.Round(time.Second).String()
 		}
 	}
 	label := "progress"
 	if final {
 		label = "summary"
 	}
-	fmt.Fprintf(stderrWriter, "nitroarchive: %s %s%s elapsed=%s input=%s output=%s rate=%s/s%s blocks=%d indexes=%d",
+	fmt.Fprintf(stderrWriter, "nitroarchive: %s %s%s elapsed=%s input=%s output=%s rate=%s/s eta=%s blocks=%d indexes=%d",
 		p.operation, label, percent, elapsed.Round(time.Millisecond), formatBytes(in), formatBytes(out), formatBytes(int64(float64(in)/elapsed.Seconds())), eta, p.blocks.Load(), p.indexes.Load())
+	workers := p.compressionWorkers.Load()
+	if workers > 0 {
+		active := p.compressionActive.Load()
+		utilization := float64(active) * 100 / float64(workers)
+		fmt.Fprintf(stderrWriter, " parallel={workers=%d threads_per_worker=%d active=%d queued=%d compressed=%d emitted=%d utilization=%.0f%%}",
+			workers, p.compressionThreads.Load(), active, p.compressionQueued.Load(), p.compressionCompleted.Load(), p.blocks.Load(), utilization)
+	}
 	raw, archive := p.raw.Load(), p.archive.Load()
 	if raw > 0 && archive > 0 {
 		ratio := float64(archive) / float64(raw)
