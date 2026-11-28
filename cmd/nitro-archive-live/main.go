@@ -22,6 +22,7 @@ import (
 	"os"
 	"strings"
 
+	"archive-remote.nitrobutton.com/nitro-archive-live/internal/blockdev"
 	appconfig "archive-remote.nitrobutton.com/nitro-archive-live/internal/config"
 	"archive-remote.nitrobutton.com/nitro-archive-live/internal/mount"
 	"archive-remote.nitrobutton.com/nitro-archive-live/internal/nar"
@@ -133,6 +134,11 @@ func run() error {
 	if err != nil { return err }
 	defer closeIn()
 	detectedSize := readerSize(in)
+	if f, isFile := in.(*os.File); isFile {
+		if st, statErr := f.Stat(); statErr == nil && blockdev.IsBlockDevice(st.Mode()) {
+			logVerbose("input is a block device: size=%d bytes", detectedSize)
+		}
+	}
 	inputBytes := detectedSize
 	if inputSizeOverride > 0 {
 		inputBytes = inputSizeOverride
@@ -152,6 +158,20 @@ func run() error {
 			}
 		} else if !errors.Is(sampleErr, errNotRandomAccess) {
 			logVerbose("input sampling skipped: %v", sampleErr)
+		}
+	}
+	if capacity, isDevice := blockDeviceCapacity(output); isDevice {
+		logVerbose("output is a block device: capacity=%d bytes", capacity)
+		if compress && inputBytes > capacity*4 {
+			logVerbose("warning: the input is much larger than the output device; the archive may not fit")
+		}
+		if decompress && detectedSize > 0 {
+			if rawSize, known := archiveRawSize(in, detectedSize, key); known {
+				logVerbose("archive restores %d bytes", rawSize)
+				if rawSize > capacity {
+					return fmt.Errorf("the archive restores %d bytes but block device %q holds only %d bytes", rawSize, output, capacity)
+				}
+			}
 		}
 	}
 	expectedOutput := int64(0)
@@ -234,7 +254,43 @@ func openOutputWithConfigSized(name string, cfg appconfig.Config, expectedSize, 
 		if err != nil { return nil, nil, err }
 		return sink, sink.Close, nil
 	}
-	f, err := os.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	flags := os.O_CREATE | os.O_TRUNC | os.O_WRONLY
+	device := false
+	if blockdev.IsBlockDevicePath(name) {
+		// Block devices are written in place: never create or truncate them.
+		flags, device = os.O_WRONLY, true
+	}
+	f, err := os.OpenFile(name, flags, 0600)
 	if err != nil { return nil, nil, err }
-	return f, f.Close, nil
+	if !device { return f, f.Close, nil }
+	return f, func() error {
+		syncErr := f.Sync()
+		closeErr := f.Close()
+		if syncErr != nil { return fmt.Errorf("flush block device: %w", syncErr) }
+		return closeErr
+	}, nil
+}
+
+// blockDeviceCapacity returns the capacity of name when it is a local block device.
+func blockDeviceCapacity(name string) (int64, bool) {
+	if name == "-" || strings.Contains(name, "://") { return 0, false }
+	if !blockdev.IsBlockDevicePath(name) { return 0, false }
+	f, err := os.Open(name)
+	if err != nil { return 0, false }
+	defer f.Close()
+	n, err := blockdev.Size(f)
+	if err != nil { return 0, false }
+	return n, true
+}
+
+// archiveRawSize reads the final index of a random-access archive input,
+// without disturbing its stream position, and returns the restored size.
+func archiveRawSize(in io.Reader, size int64, key []byte) (int64, bool) {
+	ra, ok := in.(io.ReaderAt)
+	if !ok { return 0, false }
+	if f, isFile := in.(*os.File); isFile && !blockdev.IsRandomAccess(f) { return 0, false }
+	r, err := nar.Open(ra, size, key)
+	if err != nil { return 0, false }
+	defer r.Close()
+	return r.Size(), true
 }

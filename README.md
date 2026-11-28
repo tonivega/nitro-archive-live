@@ -151,6 +151,23 @@ Progress is written to standard error, so it is safe to use while archive data i
 nitroarchive -verbose -c < source.img > source.nar
 ```
 
+### Block devices
+
+Block devices such as `/dev/sdb`, `/dev/nvme0n1p2`, or `/dev/disk4` can be used as
+the source or the destination. Their capacity is detected automatically (via the
+device size rather than `stat`), so percentage, ETA, the zero/data sample map, and
+the S3 part-size choice work exactly as they do for regular files:
+
+```bash
+sudo nitroarchive -verbose -c -i /dev/sdb -o sdb.img.nar
+sudo nitroarchive -verbose -d -i sdb.img.nar -o /dev/sdb
+```
+
+When a block device is the destination it is written in place (never created or
+truncated) and flushed before exit. If the archive is a local file, HTTP, or S3
+object with a complete index, the restored size is checked against the device
+capacity before anything is written.
+
 ### Tune block and checkpoint sizes
 
 ```bash

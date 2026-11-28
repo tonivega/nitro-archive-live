@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"archive-remote.nitrobutton.com/nitro-archive-live/internal/blockdev"
 	"archive-remote.nitrobutton.com/nitro-archive-live/internal/nar"
 )
 
@@ -189,8 +190,10 @@ func readerSize(r io.Reader) int64 {
 		return sized.Size()
 	}
 	if f, ok := r.(*os.File); ok {
-		if st, err := f.Stat(); err == nil {
-			return st.Size()
+		// Regular files and block devices (/dev/...) have a known size;
+		// pipes and character devices do not.
+		if n, ok := blockdev.FileSize(f); ok {
+			return n
 		}
 	}
 	return -1

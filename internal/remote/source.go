@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"archive-remote.nitrobutton.com/nitro-archive-live/internal/blockdev"
 	appconfig "archive-remote.nitrobutton.com/nitro-archive-live/internal/config"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -263,7 +264,13 @@ func OpenWithConfig(ctx context.Context, name string, defaults appconfig.Config)
 	if err != nil { return nil, err }
 	st, err := f.Stat()
 	if err != nil { f.Close(); return nil, err }
-	return &fileSource{File: f, size: st.Size()}, nil
+	size := st.Size()
+	if blockdev.IsBlockDevice(st.Mode()) {
+		n, err := blockdev.Size(f)
+		if err != nil { f.Close(); return nil, fmt.Errorf("determine block device size: %w", err) }
+		size = n
+	}
+	return &fileSource{File: f, size: size}, nil
 }
 
 func envBool(name string) bool {

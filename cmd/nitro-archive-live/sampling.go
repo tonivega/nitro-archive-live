@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"archive-remote.nitrobutton.com/nitro-archive-live/internal/blockdev"
 )
 
 const (
@@ -70,8 +72,7 @@ func sampleInput(r io.Reader, size int64) (*inputSampleMap, error) {
 		return nil, errNotRandomAccess
 	}
 	if f, ok := r.(*os.File); ok {
-		st, err := f.Stat()
-		if err != nil || !st.Mode().IsRegular() {
+		if !blockdev.IsRandomAccess(f) {
 			return nil, errNotRandomAccess
 		}
 	}
