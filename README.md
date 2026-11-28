@@ -75,8 +75,9 @@ in `./bin`:
 ls ./bin
 ```
 
-Set `OUTPUT_DIR` to write the executables elsewhere, `VERSION` to stamp a specific
-version into them, and `SKIP_TESTS=1` to skip the containerized test stage:
+Set `OUTPUT_DIR` to write the executables elsewhere and `VERSION` to stamp a specific
+version into them. The test suite always runs before anything is compiled, and a
+failing test stops the build:
 
 ```bash
 OUTPUT_DIR=/tmp/nitro VERSION=v1.0.7 ./build.sh
@@ -89,6 +90,20 @@ docker build --target test .
 docker build --target artifact --output=type=local,dest=./bin .
 ./bin/nitro-archive-live-linux-amd64 -h
 ```
+
+### Run the tests
+
+```bash
+sh ./scripts/run-tests.sh
+```
+
+The script runs `go vet` and every test verbosely, including an integrity test
+that generates 100 MiB of deterministic PRNG data, compresses it, verifies the
+archive structure (header and record CRCs, sequence numbers, index snapshots,
+footer), decompresses it, and compares the result with the original byte for byte
+and by SHA-256, plus random-access reads. A results banner is always printed,
+even when every test passes. Set `NAR_INTEGRITY_BYTES` to change the sample size
+and `TEST_TIMEOUT` to change the `go test` timeout.
 
 ## Common recipes
 
@@ -127,6 +142,8 @@ nitroarchive -d -i backup.tar.nar | tar -tf -
 nitroarchive -verbose -c -i source.img -o source.nar
 nitroarchive -verbose -d -i source.nar -o restored.img
 ```
+
+When the input supports random access (a regular file, HTTP, or S3), verbose mode first reads 50 samples of 1 MiB spread evenly across the input and prints a map of regions containing data (`#`, `+`) and zeros (`.`, `:`). The map is used to weight the ETA, because zero-filled regions are processed much faster than ordinary data.
 
 Progress is written to standard error, so it is safe to use while archive data is written to standard output:
 

@@ -31,8 +31,14 @@ type operationProgress struct {
 	compressionActive    atomic.Int64
 	compressionQueued    atomic.Int64
 	compressionCompleted atomic.Int64
+	samples              atomic.Pointer[inputSampleMap]
 	stop                 chan struct{}
 	done      chan struct{}
+}
+
+// setSampleMap enables the sampled, data/zero-aware ETA estimate.
+func (p *operationProgress) setSampleMap(m *inputSampleMap) {
+	p.samples.Store(m)
 }
 
 func newOperationProgress(operation string, total int64) *operationProgress {
@@ -99,6 +105,12 @@ func (p *operationProgress) report(final bool) {
 		case processed >= p.total:
 			eta = "0s"
 		case processed > 0:
+			if m := p.samples.Load(); m != nil {
+				if remaining, ok := m.estimateRemaining(processed, elapsed); ok {
+					eta = remaining.Round(time.Second).String() + "(sampled)"
+					break
+				}
+			}
 			rate := float64(processed) / elapsed.Seconds()
 			if rate > 0 {
 				remaining := time.Duration(float64(p.total-processed) / rate * float64(time.Second))

@@ -10,7 +10,11 @@
 # Environment variables:
 #   OUTPUT_DIR   destination directory for the executables (default ./bin)
 #   VERSION      version stamped into the binaries (default: latest v* tag)
-#   SKIP_TESTS   set to 1 to skip the containerized test stage
+#   TEST_TIMEOUT go test timeout inside the container (default 30m)
+#
+# The test suite (go vet, every unit test, and the 100 MiB PRNG integrity
+# round trip) always runs before anything is compiled, and a results banner is
+# always printed. A failing test stops the build.
 #   LOG_FILE     log destination (default ./build.log next to this script)
 #
 # All build output is streamed in full: BuildKit runs with plain progress and
@@ -84,6 +88,7 @@ fi
 if [ -z "${version}" ]; then
     version="v1.0.0-dev"
 fi
+test_timeout="${TEST_TIMEOUT:-30m}"
 
 # Prefer buildx when it is installed; fall back to the BuildKit-enabled
 # `docker build`. Both support the stages used below.
@@ -116,19 +121,19 @@ echo "nar@nitrobutton.com"
 echo "log file:      ${log_file}"
 echo "build command: ${build_command[*]}"
 
-if [ "${SKIP_TESTS:-0}" != "1" ]; then
-    echo "Running go vet and the test suite in Docker..."
-    if ! run "${build_command[@]}" \
-        --target test \
-        --progress=plain \
-        ${no_cache_test[@]+"${no_cache_test[@]}"} \
-        --build-arg "VERSION=${version}" \
-        "${script_dir}"; then
-        echo "error: the containerized test stage failed; see the output above and ${log_file}"
-        exit 1
-    fi
-else
-    echo "Skipping tests because SKIP_TESTS=1"
+if [ "${SKIP_TESTS:-0}" = "1" ]; then
+    echo "note: SKIP_TESTS is no longer honored; the test suite always runs before compiling"
+fi
+echo "Running go vet, the test suite, and the 100 MiB PRNG integrity test in Docker..."
+if ! run "${build_command[@]}" \
+    --target test \
+    --progress=plain \
+    ${no_cache_test[@]+"${no_cache_test[@]}"} \
+    --build-arg "VERSION=${version}" \
+    --build-arg "TEST_TIMEOUT=${test_timeout}" \
+    "${script_dir}"; then
+    echo "error: the containerized test stage failed; nothing was compiled. See the banner above and ${log_file}"
+    exit 1
 fi
 
 echo "Cross-compiling executables..."
@@ -137,6 +142,7 @@ if ! run "${build_command[@]}" \
     --target artifact \
     --progress=plain \
     --build-arg "VERSION=${version}" \
+    --build-arg "TEST_TIMEOUT=${test_timeout}" \
     --output "type=local,dest=${output_dir}" \
     "${script_dir}"; then
     echo "error: the cross-compilation stage failed; see the output above and ${log_file}"

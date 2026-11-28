@@ -26,7 +26,7 @@ Alternatively, use the build script:
 
     ./build.sh
 
-The script uses Docker to run `go vet` and the test suite, cross-compile every supported platform, and leave the executables in `./bin`. Override the destination with `OUTPUT_DIR`, the stamped version with `VERSION`, and skip the tests with `SKIP_TESTS=1`. Docker can also be invoked directly:
+The script uses Docker to run `go vet` and the test suite, cross-compile every supported platform, and leave the executables in `./bin`. Override the destination with `OUTPUT_DIR` and the stamped version with `VERSION`. Tests always run before compiling: the Docker compile stages depend on the test stage, which runs `scripts/run-tests.sh` (vet, all tests, and the 100 MiB PRNG compress/decompress integrity check) and always prints a results banner. Docker can also be invoked directly:
 
     docker build --target test .
     docker build --target artifact --output=type=local,dest=./bin .

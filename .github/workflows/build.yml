@@ -30,11 +30,8 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache: true
 
-      - name: Vet
-        run: go vet ./...
-
-      - name: Test
-        run: go test ./...
+      - name: Vet, test, and verify the 100 MiB PRNG integrity round trip
+        run: sh ./scripts/run-tests.sh
 
       - name: Build
         run: |
@@ -47,6 +44,7 @@ jobs:
 
   cross-build:
     name: Cross build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: test
     runs-on: ubuntu-latest
     continue-on-error: ${{ matrix.experimental }}
     strategy:
@@ -94,6 +92,7 @@ jobs:
 
   docker-build:
     name: Containerized test and build script
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Check out the repository

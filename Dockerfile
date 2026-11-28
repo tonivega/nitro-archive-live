@@ -14,14 +14,19 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 COPY . .
 
-# Test stage: static analysis and the unit test suite.
+# Test stage: go vet, the full test suite, and the 100 MiB PRNG integrity
+# round trip. A results banner is always printed. The compile stages copy the
+# marker produced here, so nothing is compiled unless every test passed.
 FROM base AS test
+ARG TEST_TIMEOUT=30m
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    go vet ./... && go test ./...
+    TEST_TIMEOUT="${TEST_TIMEOUT}" TESTS_PASSED_MARKER=/tests-passed sh ./scripts/run-tests.sh
 
 # Distribution stage: cross-compile every supported platform.
 FROM base AS dist
+# Tests always run before compiling.
+COPY --from=test /tests-passed /tests-passed
 ARG VERSION=v1.0.0-dev
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
@@ -47,6 +52,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 # Single-platform stage for `docker build --platform ...`.
 FROM base AS singleplatform
+# Tests always run before compiling.
+COPY --from=test /tests-passed /tests-passed
 ARG VERSION=v1.0.0-dev
 ARG TARGETOS
 ARG TARGETARCH

@@ -132,7 +132,8 @@ func run() error {
 	in, closeIn, err := openInputWithConfig(input, cfg)
 	if err != nil { return err }
 	defer closeIn()
-	inputBytes := readerSize(in)
+	detectedSize := readerSize(in)
+	inputBytes := detectedSize
 	if inputSizeOverride > 0 {
 		inputBytes = inputSizeOverride
 		logVerbose("using the supplied input size: %d bytes", inputSizeOverride)
@@ -141,6 +142,17 @@ func run() error {
 		logVerbose("input opened: size=%d bytes", inputBytes)
 	} else {
 		logVerbose("input opened: size unknown; pass -input-size to enable percentage and ETA reporting")
+	}
+	var sampleMap *inputSampleMap
+	if verbose && detectedSize > 0 {
+		if m, sampleErr := sampleInput(in, detectedSize); sampleErr == nil {
+			sampleMap = m
+			for _, line := range m.describe() {
+				logVerbose("%s", line)
+			}
+		} else if !errors.Is(sampleErr, errNotRandomAccess) {
+			logVerbose("input sampling skipped: %v", sampleErr)
+		}
 	}
 	expectedOutput := int64(0)
 	if compress {
@@ -153,6 +165,7 @@ func run() error {
 	var progress *operationProgress
 	if verbose {
 		progress = newOperationProgress(operation, inputBytes)
+		if sampleMap != nil { progress.setSampleMap(sampleMap) }
 		in = progress.wrapReader(in)
 		out = progress.wrapWriter(out)
 		defer progress.close()
