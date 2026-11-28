@@ -548,6 +548,7 @@ sha256sum -c source.img.sha256
 - HTTP output is not supported; use a local file, stdout, or S3 output.
 - Random access requires a complete final index and footer.
 - FUSE availability and permissions depend on the host operating system.
+- FUSE mounting is only available on Linux and macOS; Windows builds support compression and decompression only.
 
 ## License and attribution
 

@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 // Copyright (c) 2026 Antonio Vega Alvarez
 // Licensed under the Apache License, Version 2.0.
 // https://github.com/tonivega/nitro-archive-live - nar@nitrobutton.com
