@@ -1,19 +1,63 @@
 # syntax=docker/dockerfile:1
+# Copyright (c) 2026 Antonio Vega Alvarez
+# Licensed under the Apache License, Version 2.0.
+# https://github.com/tonivega/nitro-archive-live - nar@nitrobutton.com
 
-FROM --platform=$BUILDPLATFORM golang:1.23-alpine AS build
+ARG GO_VERSION=1.23
+
+FROM golang:${GO_VERSION}-alpine AS base
+ENV CGO_ENABLED=0
 WORKDIR /src
-
-COPY go.mod ./
+RUN apk add --no-cache git
+COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
-
 COPY . .
+
+# Test stage: static analysis and the unit test suite.
+FROM base AS test
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go vet ./... && go test ./...
+
+# Distribution stage: cross-compile every supported platform.
+FROM base AS dist
+ARG VERSION=v1.0.0-dev
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    set -eu; \
+    mkdir -p /out; \
+    for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do \
+        goos="${target%/*}"; \
+        goarch="${target#*/}"; \
+        name="nitro-archive-live-${goos}-${goarch}"; \
+        if [ "${goos}" = "windows" ]; then name="${name}.exe"; fi; \
+        echo "building ${name} (${VERSION})"; \
+        if GOOS="${goos}" GOARCH="${goarch}" go build -trimpath \
+                -ldflags "-s -w -X main.programVersion=${VERSION}" \
+                -o "/out/${name}" ./cmd/nitro-archive-live; then \
+            echo "built ${name}"; \
+        else \
+            echo "warning: target ${target} is not supported by this source tree and was skipped" >&2; \
+            rm -f "/out/${name}"; \
+        fi; \
+    done; \
+    hostbin="/out/nitro-archive-live-$(go env GOHOSTOS)-$(go env GOHOSTARCH)"; \
+    if [ -f "${hostbin}" ]; then cp "${hostbin}" /out/nitro-archive-live; fi
+
+# Single-platform stage for `docker build --platform ...`.
+FROM base AS singleplatform
+ARG VERSION=v1.0.0-dev
 ARG TARGETOS
 ARG TARGETARCH
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags="-s -w" -o /out/nitro-archive-live ./cmd/nitro-archive-live
+    GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" \
+    go build -trimpath -ldflags "-s -w -X main.programVersion=${VERSION}" \
+    -o /out/nitro-archive-live ./cmd/nitro-archive-live
 
 FROM scratch AS artifact
-COPY --from=build /out/nitro-archive-live /nitro-archive-live
+COPY --from=dist /out/ /
+
+FROM scratch AS binary
+COPY --from=singleplatform /out/nitro-archive-live /nitro-archive-live

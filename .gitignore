@@ -1,6 +1,10 @@
 # Build and test outputs
 /nitro-archive-live
+/bin/
 /dist/
+/build.log
+/logs
+nitro-archive-live-*-*
 *.test
 *.out
 
@@ -12,6 +16,7 @@
 .env.*
 !.env.example
 .nitroarchiverc
+*.log
 
 # Editors and operating systems
 .idea/

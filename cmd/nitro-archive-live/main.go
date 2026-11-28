@@ -1,3 +1,14 @@
+// Copyright (c) 2026 Antonio Vega Alvarez
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Project: https://github.com/tonivega/nitro-archive-live
+// Contact: nar@nitrobutton.com
+
 package main
 
 import (
@@ -17,9 +28,26 @@ import (
 	"archive-remote.nitrobutton.com/nitro-archive-live/internal/remote"
 )
 
-const programVersion = "0.9"
+// programVersion is replaced at build time with
+// -ldflags "-X main.programVersion=v1.0.X".
+var programVersion = "v1.0.0-dev"
+
+const (
+	projectURL     = "https://github.com/tonivega/nitro-archive-live"
+	contactAddress = "nar@nitrobutton.com"
+	copyrightLine  = "Copyright (c) 2026 Antonio Vega Alvarez. Licensed under the Apache License 2.0."
+)
+
+// printAttribution writes the version, project URL, and contact address.
+// It is written to stderr on every run so the attribution travels with the tool.
+func printAttribution(w io.Writer) {
+	fmt.Fprintf(w, "nitro-archive-live %s\n", programVersion)
+	fmt.Fprintln(w, projectURL)
+	fmt.Fprintln(w, contactAddress)
+}
 
 func main() {
+	printAttribution(os.Stderr)
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "nitro-archive-live:", err)
 		os.Exit(1)
@@ -32,7 +60,7 @@ func run() error {
 	if err != nil { return fmt.Errorf("load configuration: %w", err) }
 	var compress, decompress, fuseMode, wizardConfig, verbose bool
 	var input, output, keyText string
-	var blockSize, checkpoint int64
+	var blockSize, checkpoint, s3PartSize, inputSizeOverride int64
 	flag.BoolVar(&compress, "c", false, "compress")
 	flag.BoolVar(&decompress, "d", false, "decompress")
 	flag.BoolVar(&fuseMode, "fuse", false, "mount an archive")
@@ -43,13 +71,17 @@ func run() error {
 	flag.StringVar(&keyText, "key", cfg.Key, "AES-256 key in hex or base64 (prefer NITROARCHIVE_KEY)")
 	flag.Int64Var(&blockSize, "block-size", cfg.BlockSize, "uncompressed bytes per independently seekable block")
 	flag.Int64Var(&checkpoint, "checkpoint", cfg.Checkpoint, "uncompressed bytes between index snapshots")
+	flag.Int64Var(&s3PartSize, "s3-part-size", 0, "S3 multipart upload part size in bytes (0 chooses it automatically; 1 GiB when the size is unknown)")
+	flag.Int64Var(&inputSizeOverride, "input-size", 0, "total input size in bytes when it cannot be detected, for example when reading from stdin")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
-		fmt.Fprintf(out, "nitro-archive-live version %s\n\n", programVersion)
+		fmt.Fprintf(out, "nitro-archive-live version %s\n", programVersion)
+		fmt.Fprintf(out, "%s\n%s\n\n", projectURL, contactAddress)
 		fmt.Fprintf(out, "Usage: nitro-archive-live [options]\n       nitro-archive-live --fuse SOURCE MOUNT_POINT\n\nOptions:\n")
 		flag.PrintDefaults()
-		fmt.Fprintln(out, "\nQuestions or feedback: toni@nitrobutton.com")
+		fmt.Fprintln(out, "\nQuestions or feedback: "+contactAddress)
 		fmt.Fprintln(out, "Support us: https://nitrobutton.com")
+		fmt.Fprintln(out, copyrightLine)
 	}
 	flag.Parse()
 	logVerbose := func(format string, args ...any) {
@@ -92,6 +124,8 @@ func run() error {
 	if compress == decompress { return errors.New("select exactly one of -c or -d") }
 	if blockSize <= 0 || blockSize > int64(^uint32(0)) { return errors.New("invalid --block-size") }
 	if checkpoint <= 0 { return errors.New("invalid --checkpoint") }
+	if s3PartSize < 0 { return errors.New("-s3-part-size cannot be negative") }
+	if inputSizeOverride < 0 { return errors.New("-input-size cannot be negative") }
 	operation := "decompression"
 	if compress { operation = "compression" }
 	logVerbose("starting %s: input=%q output=%q", operation, input, output)
@@ -99,16 +133,21 @@ func run() error {
 	if err != nil { return err }
 	defer closeIn()
 	inputBytes := readerSize(in)
+	if inputSizeOverride > 0 {
+		inputBytes = inputSizeOverride
+		logVerbose("using the supplied input size: %d bytes", inputSizeOverride)
+	}
 	if inputBytes >= 0 {
 		logVerbose("input opened: size=%d bytes", inputBytes)
 	} else {
-		logVerbose("input opened: size unknown")
+		logVerbose("input opened: size unknown; pass -input-size to enable percentage and ETA reporting")
 	}
 	expectedOutput := int64(0)
 	if compress {
 		expectedOutput = safeCompressionUploadEstimate(inputBytes)
 	}
-	out, closeOut, err := openOutputWithConfigSized(output, cfg, expectedOutput)
+	if s3PartSize > 0 { logVerbose("S3 multipart part size: %d bytes", s3PartSize) }
+	out, closeOut, err := openOutputWithConfigSized(output, cfg, expectedOutput, s3PartSize)
 	if err != nil { return err }
 	logVerbose("output opened")
 	var progress *operationProgress
@@ -166,18 +205,19 @@ func openInputWithConfig(name string, cfg appconfig.Config) (io.Reader, func() e
 	if err != nil { return nil, nil, err }
 	return f, f.Close, nil
 }
+
 func openOutput(name string) (io.Writer, func() error, error) {
 	return openOutputWithConfig(name, appconfig.Defaults())
 }
 
 func openOutputWithConfig(name string, cfg appconfig.Config) (io.Writer, func() error, error) {
-	return openOutputWithConfigSized(name, cfg, 0)
+	return openOutputWithConfigSized(name, cfg, 0, 0)
 }
 
-func openOutputWithConfigSized(name string, cfg appconfig.Config, expectedSize int64) (io.Writer, func() error, error) {
+func openOutputWithConfigSized(name string, cfg appconfig.Config, expectedSize, partSize int64) (io.Writer, func() error, error) {
 	if name == "-" { return os.Stdout, func() error { return nil }, nil }
 	if strings.HasPrefix(name, "s3://") {
-		sink, err := remote.CreateWithConfigSized(context.Background(), name, cfg, expectedSize)
+		sink, err := remote.CreateWithConfigSized(context.Background(), name, cfg, expectedSize, partSize)
 		if err != nil { return nil, nil, err }
 		return sink, sink.Close, nil
 	}

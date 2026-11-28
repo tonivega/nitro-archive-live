@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Antonio Vega Alvarez
+// Licensed under the Apache License, Version 2.0.
+// https://github.com/tonivega/nitro-archive-live - nar@nitrobutton.com
+
 package main
 
 import (
@@ -89,11 +93,17 @@ func (p *operationProgress) report(final bool) {
 			processed = p.total
 		}
 		percent = fmt.Sprintf(" %.1f%%", float64(processed)*100/float64(p.total))
-		if processed >= p.total {
+		// Simple linear estimate: the average rate observed over the elapsed
+		// period is applied to the raw bytes that remain.
+		switch {
+		case processed >= p.total:
 			eta = "0s"
-		} else if processed > 0 {
-			remaining := time.Duration(float64(elapsed) * float64(p.total-processed) / float64(processed))
-			eta = remaining.Round(time.Second).String()
+		case processed > 0:
+			rate := float64(processed) / elapsed.Seconds()
+			if rate > 0 {
+				remaining := time.Duration(float64(p.total-processed) / rate * float64(time.Second))
+				eta = remaining.Round(time.Second).String()
+			}
 		}
 	}
 	label := "progress"

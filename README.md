@@ -1,207 +1,574 @@
 # NitroArchive
 
-`nitroarchive` (`nitrobutton-archive-remote`) is a streaming compressed container designed for random range reads from local files, HTTP servers, and S3-compatible object storage. A FUSE mount exposes the archive's uncompressed byte stream as a read-only file named `data`.
+A streaming, seekable compressed archive format for large byte streams.
 
-## Properties
+NitroArchive creates independently compressed Zstandard blocks that can be read locally or fetched on demand from HTTP and S3-compatible object storage. Archives can also be mounted with FUSE as a read-only file named `data`.
 
-- Independent, seekable Zstandard blocks; 4 MiB uncompressed by default.
-- Zstandard's best-compression setting from `klauspost/compress`.
-- Processor-aware parallel block compression with two Zstandard threads per worker and strictly ordered archive output.
-- No temporary files during compression, decompression, remote access, or mounting.
-- Complete incremental index snapshots every 250 MiB by default.
-- A complete final index and fixed-size footer for efficient range lookup.
-- Optional authenticated AES-256-GCM encryption of every compressed block and every index.
-- Streaming recovery: decompression emits every complete block and tolerates a truncated trailing record. Authentication failures and structural corruption still produce errors.
-- HTTP and S3 readers request only the compressed ranges needed for a read.
+## Why NitroArchive?
 
-The current format represents one byte stream per archive. It is suitable for disk images, database snapshots, tar streams, and individual large files. FUSE therefore exposes one file, `data`, rather than interpreting an embedded filesystem.
+- **Streaming:** compress and decompress without temporary files.
+- **Seekable:** independently compressed blocks support efficient random reads.
+- **Remote-friendly:** HTTP and S3 readers fetch only the required ranges.
+- **Fast:** blocks are compressed concurrently while archive output remains ordered.
+- **Recoverable:** complete blocks can be restored from a truncated archive tail.
+- **Encrypted:** optional authenticated AES-256-GCM encryption for blocks and indexes.
+- **Mountable:** expose the uncompressed stream through a read-only FUSE mount.
 
-## Build
+> NitroArchive stores one byte stream per archive. It is ideal for disk images, database snapshots, tar streams, and individual large files. It is not a multi-file archive format by itself; package directories as a tar stream when needed.
 
-Go 1.23 or newer and FUSE are required.
+## Quick start
 
-    go build -o nitroarchive ./cmd/nitroarchive
+Build the command:
 
-Alternatively, use the build script from the directory where the executable should be created:
+```bash
+go build -o nitroarchive ./cmd/nitroarchive
+```
 
-    ./build.sh
+Compress and restore a file:
 
-This builds the static binary with Docker and exports it as `nitroarchive` in the current directory. You can also invoke Docker directly and choose another destination:
+```bash
+./nitroarchive -c -i source.img -o source.nar
+./nitroarchive -d -i source.nar -o restored.img
+cmp source.img restored.img
+```
 
-    docker build --output=type=local,dest=./dist .
+Or use standard input and standard output:
 
-On Linux, install the system FUSE package if it is not already present. FUSE mounting is not supported by every container or serverless environment.
+```bash
+./nitroarchive -c < source.img > source.nar
+./nitroarchive -d < source.nar > restored.img
+```
 
-## Compression and decompression
+## Requirements
 
-Standard input to standard output:
+- Go 1.23 or newer when building from source.
+- Docker when using the provided containerized build script.
+- FUSE 3 or a compatible FUSE installation when mounting archives.
+- An S3-compatible account only when reading from or writing to S3.
 
-    nitroarchive -c < source.img > source.nar
-    nitroarchive -d < source.nar > source.img
+## Installation and build options
 
-Named files:
+### Build with Go
 
-    nitroarchive -c -i source.img -o source.nar
-    nitroarchive -d -i source.nar -o source.img
+```bash
+git clone <repository-url>
+cd nitroarchive
+go build -trimpath -o nitroarchive ./cmd/nitroarchive
+./nitroarchive -h
+```
 
-HTTP, HTTPS, and S3 URLs are also accepted as streaming inputs. S3 URLs can also be used as outputs. S3 inputs and outputs use the same credentials and endpoint configuration as FUSE mode. Outputs use multipart uploads; when the original input size is known, NitroArchive chooses a conservative part size from that size to remain safely below S3's 10,000-part limit. Unknown-size streams use a part size that supports the maximum S3 object size:
+Install into your Go binary directory:
 
-    nitroarchive -c -i s3://flexvega-backup/playground/narchive.img.fat32 -o source.nar
-    nitroarchive -d -i https://downloads.example.com/source.nar -o source.img
-    nitroarchive -c -i source.img -o s3://archive-bucket/images/source.nar
-    nitroarchive -d -i source.nar -o s3://archive-bucket/images/source.img
+```bash
+go install ./cmd/nitroarchive
+nitroarchive -h
+```
 
-Configure block and checkpoint sizes in bytes:
+### Build a static binary with Docker
 
-    nitroarchive -c -block-size 8388608 -checkpoint 524288000 -i source -o source.nar
+The build script uses Docker to create a reproducible toolchain, run `go vet` and
+the test suite, cross-compile every supported platform, and leave the executables
+in `./bin`:
 
-Compression remains streaming regardless of these settings. Blocks are compressed concurrently and held in a bounded pipeline until earlier blocks are ready, so archive records are always written in input order. Each compressor uses two internal Zstandard threads; the number of simultaneous block workers is derived from the processor resources available through Go's `GOMAXPROCS` setting. Memory use includes up to roughly two blocks per compression worker, the accumulated block index, and one multipart part for S3 outputs. Index snapshots are copies of the complete block table at that point, allowing a receiver or recovery tool to locate all preceding blocks before the final footer arrives.
+```bash
+./build.sh
+ls ./bin
+```
 
-Compression pipeline:
+Set `OUTPUT_DIR` to write the executables elsewhere, `VERSION` to stamp a specific
+version into them, and `SKIP_TESTS=1` to skip the containerized test stage:
 
-    Input byte stream
-           |
-           v
-    +-------------------+
-    | Split into blocks |
-    +-------------------+
-           |
-           v
-    +---------------------------------------+
-    | Bounded queue                         |
-    |  +----------+ +----------+     +----+ |
-    |  | Worker 1 | | Worker 2 | ... | Wn | |  Zstandard compression
-    |  +----------+ +----------+     +----+ |
-    +---------------------------------------+
-           |
-           v
-    +----------------------------+
-    | Reorder by original block  |
-    +----------------------------+
-           |
-           v
-    [block records] -> [checkpoint indexes] -> [final index] -> [footer]
-           |
-           v
-       .nar output
+```bash
+OUTPUT_DIR=/tmp/nitro VERSION=v1.0.7 ./build.sh
+```
 
-If encryption is enabled, each compressed block and index payload is encrypted and authenticated before its record is emitted.
+Docker can also be invoked directly:
 
-Use `-verbose` to print progress every five seconds. Transfer totals, throughput, completion percentage, ETA, blocks and index snapshots processed, compression ratio, bytes saved, and a final strategy summary are written to stderr. ETA is shown as `unknown` when the input size is unavailable and as `0s` once a known-size input is complete. Compression reports also include block-worker count, Zstandard threads per worker, active and queued blocks, compressed and ordered-emitted block totals, and current worker utilization. In FUSE mode, verbose output reports internal getattr, open, read, cache-hit, block-load, byte, and error counters every ten seconds and when the mount stops.
+```bash
+docker build --target test .
+docker build --target artifact --output=type=local,dest=./bin .
+./bin/nitro-archive-live-linux-amd64 -h
+```
+
+## Common recipes
+
+### Archive a disk image
+
+```bash
+nitroarchive -c -i server.img -o server.img.nar
+nitroarchive -d -i server.img.nar -o server-restored.img
+sha256sum server.img server-restored.img
+```
+
+### Archive a directory as a tar stream
+
+NitroArchive stores a single stream, so use `tar` to preserve a directory tree:
+
+```bash
+tar -C /srv/data -cf - . | nitroarchive -c -o backup.tar.nar
+```
+
+Restore it:
+
+```bash
+mkdir -p restored
+nitroarchive -d -i backup.tar.nar | tar -C restored -xf -
+```
+
+List the embedded tar archive without extracting it:
+
+```bash
+nitroarchive -d -i backup.tar.nar | tar -tf -
+```
+
+### Show progress
+
+```bash
+nitroarchive -verbose -c -i source.img -o source.nar
+nitroarchive -verbose -d -i source.nar -o restored.img
+```
+
+Progress is written to standard error, so it is safe to use while archive data is written to standard output:
+
+```bash
+nitroarchive -verbose -c < source.img > source.nar
+```
+
+### Tune block and checkpoint sizes
+
+```bash
+nitroarchive -c \
+  -block-size 8388608 \
+  -checkpoint 524288000 \
+  -i source.img \
+  -o source.nar
+```
+
+This example uses 8 MiB blocks and a 500 MiB checkpoint interval.
+
+- Larger blocks can improve compression but increase the amount fetched for small random reads.
+- Smaller blocks improve seek granularity but add metadata and request overhead.
+- More frequent checkpoints improve intermediate index availability but increase archive size.
+
+The defaults are 4 MiB blocks and 250 MiB checkpoints.
 
 ## Encryption
 
-Encryption is enabled whenever a key is supplied. The key must be exactly 32 random bytes encoded as 64 hexadecimal characters or standard base64. Generate one with:
+Encryption is enabled whenever a key is supplied. Keys must contain exactly 32 random bytes encoded as 64 hexadecimal characters or standard base64.
 
-    openssl rand -hex 32
+Generate a key and create an encrypted archive:
 
-Prefer the environment variable so the key is not exposed in process listings:
+```bash
+export NITROARCHIVE_KEY="$(openssl rand -hex 32)"
+printf '%s\n' "$NITROARCHIVE_KEY" > nitroarchive.key
+chmod 600 nitroarchive.key
 
-    export NITROARCHIVE_KEY='hexadecimal-key-here'
-    nitroarchive -c -i source -o source.nar
-    nitroarchive -d -i source.nar -o source
+nitroarchive -c -i source.img -o source.img.nar
+nitroarchive -d -i source.img.nar -o restored.img
+```
 
-`-key` is also accepted. Prefixes `hex:` and `base64:` are optional. Encryption uses a random per-archive nonce prefix and a unique record sequence number. Record metadata is authenticated as AES-GCM additional data. Losing the key makes encrypted data and indexes unrecoverable.
+Load the key in a later shell:
 
-## Default configuration
+```bash
+export NITROARCHIVE_KEY="$(cat nitroarchive.key)"
+nitroarchive -d -i source.img.nar -o restored.img
+```
 
-NitroArchive first loads JSON defaults and S3 credentials from `~/.nitroarchiverc`. If that file does not exist, it searches for `.nitroarchiverc` from the current working directory upward through its parent directories. Start the interactive configuration wizard with:
+The `-key` option is also supported:
 
-    nitroarchive -wizardconfig
+```bash
+nitroarchive -c -key 'hex:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' -i source.img -o source.nar
+```
 
-The wizard configures block and checkpoint sizes, an optional encryption key, AWS credentials, region, S3-compatible endpoint, and path-style addressing. It can test access to an `s3://bucket/object` before saving. If the test fails, the wizard reports the error and still offers to save the configuration.
+Using `NITROARCHIVE_KEY` is preferred because command-line arguments may be visible in process listings and shell history. Store the key separately from the archive and back it up securely. An encrypted archive cannot be recovered without its key.
 
-Command-line options override file defaults. `NITROARCHIVE_KEY` overrides the configured key when `-key` is not supplied. AWS and `NITROARCHIVE_S3_*` environment variables override corresponding configured S3 values. Because the file can contain secrets, it is written with user-only permissions.
+## Remote input and S3 output
+
+### Read an archive over HTTPS
+
+HTTP servers must return `Content-Length` and support byte-range requests for random access and FUSE mounting.
+
+Stream-decompress an HTTPS archive:
+
+```bash
+nitroarchive -d \
+  -i https://downloads.example.com/backups/server.img.nar \
+  -o server.img
+```
+
+Compress a remote object into a local archive:
+
+```bash
+nitroarchive -c \
+  -i https://downloads.example.com/images/server.img \
+  -o server.img.nar
+```
+
+### Use Amazon S3
+
+NitroArchive uses the standard AWS SDK credential chain:
+
+```bash
+export AWS_PROFILE=archive-operator
+export AWS_REGION=eu-west-1
+
+nitroarchive -c \
+  -i source.img \
+  -o s3://company-archives/images/source.img.nar
+
+nitroarchive -d \
+  -i s3://company-archives/images/source.img.nar \
+  -o restored.img
+```
+
+Copy from one S3 object to another while transforming the stream:
+
+```bash
+nitroarchive -c \
+  -i s3://source-bucket/images/source.img \
+  -o s3://archive-bucket/images/source.img.nar
+```
+
+S3 outputs use multipart uploads. Inputs generally require `s3:GetObject`; outputs require `s3:PutObject` and the multipart-upload permissions applicable to the bucket policy.
+
+### Use an S3-compatible provider
+
+Set a custom endpoint and, if required, path-style addressing:
+
+```bash
+export AWS_ACCESS_KEY_ID='your-access-key'
+export AWS_SECRET_ACCESS_KEY='your-secret-key'
+export AWS_REGION='us-east-1'
+export NITROARCHIVE_S3_ENDPOINT='https://s3.example.com'
+export NITROARCHIVE_S3_PATH_STYLE=true
+
+nitroarchive -c \
+  -i source.img \
+  -o s3://archive-bucket/source.img.nar
+```
+
+Wasabi example:
+
+```bash
+export AWS_ACCESS_KEY_ID='your-access-key'
+export AWS_SECRET_ACCESS_KEY='your-secret-key'
+export AWS_REGION='us-east-1'
+export NITROARCHIVE_S3_ENDPOINT='https://s3.us-east-1.wasabisys.com'
+export NITROARCHIVE_S3_PATH_STYLE=false
+
+nitroarchive -d \
+  -i s3://archive-bucket/source.img.nar \
+  -o source.img
+```
+
+OVHcloud example for the `gra` region:
+
+```bash
+export AWS_ACCESS_KEY_ID='your-access-key'
+export AWS_SECRET_ACCESS_KEY='your-secret-key'
+export AWS_REGION='gra'
+export NITROARCHIVE_S3_ENDPOINT='https://s3.gra.io.cloud.ovh.net'
+export NITROARCHIVE_S3_PATH_STYLE=false
+
+nitroarchive -d \
+  -i s3://archive-bucket/source.img.nar \
+  -o source.img
+```
+
+Use the endpoint and region assigned to your bucket.
+
+## FUSE mounts
+
+A FUSE mount exposes the uncompressed archive stream as one read-only file named `data`.
+
+### Mount a local archive
+
+```bash
+sudo mkdir -p /mnt/nitro
+nitroarchive --fuse ./source.img.nar /mnt/nitro
+```
+
+In another terminal:
+
+```bash
+ls -lh /mnt/nitro/data
+sha256sum /mnt/nitro/data
+dd if=/mnt/nitro/data of=sample.bin bs=1M skip=100 count=4 status=progress
+```
+
+Unmount it:
+
+```bash
+fusermount3 -u /mnt/nitro
+```
+
+On systems without `fusermount3`:
+
+```bash
+umount /mnt/nitro
+```
+
+### Mount an HTTPS archive
+
+```bash
+mkdir -p "$HOME/mnt/nitro"
+nitroarchive --fuse \
+  https://downloads.example.com/backups/source.img.nar \
+  "$HOME/mnt/nitro"
+```
+
+### Mount an S3 archive
+
+```bash
+mkdir -p "$HOME/mnt/nitro"
+nitroarchive --fuse \
+  s3://company-archives/images/source.img.nar \
+  "$HOME/mnt/nitro"
+```
+
+For verbose FUSE statistics:
+
+```bash
+nitroarchive -verbose --fuse source.img.nar /mnt/nitro
+```
+
+The mount uses `allow_other`. Non-root users may need this line in `/etc/fuse.conf`:
+
+```text
+user_allow_other
+```
+
+FUSE mode requires the complete final index and footer. A truncated archive may still be stream-recoverable, but it cannot be mounted for random access.
+
+## Configuration file
+
+Start the interactive configuration wizard:
+
+```bash
+nitroarchive -wizardconfig
+```
+
+NitroArchive first checks `~/.nitroarchiverc`. If that file does not exist, it searches for `.nitroarchiverc` from the current directory upward through parent directories.
 
 Example configuration:
 
-    {
-      "block_size": 4194304,
-      "checkpoint": 262144000,
-      "aws_access_key_id": "...",
-      "aws_secret_access_key": "...",
-      "aws_region": "us-east-1",
-      "s3_endpoint": "https://s3.example.com",
-      "s3_path_style": true
-    }
+```json
+{
+  "block_size": 4194304,
+  "checkpoint": 262144000,
+  "aws_access_key_id": "your-access-key",
+  "aws_secret_access_key": "your-secret-key",
+  "aws_region": "us-east-1",
+  "s3_endpoint": "https://s3.example.com",
+  "s3_path_style": true
+}
+```
 
-## FUSE
+Protect configuration files that contain credentials:
 
-Mount a local archive:
+```bash
+chmod 600 ~/.nitroarchiverc
+```
 
-    mkdir -p /mnt/nitro
-    nitroarchive --fuse ./source.nar /mnt/nitro
-    dd if=/mnt/nitro/data of=/dev/null skip=100 count=1
+Precedence is generally:
 
-Mount an HTTP/HTTPS archive. The server must provide `Content-Length` and support byte ranges:
+1. Command-line options.
+2. Relevant environment variables.
+3. Configuration file values.
+4. Built-in defaults.
 
-    nitroarchive --fuse https://downloads.example.com/source.nar /mnt/nitro
+Useful environment variables include:
 
-Mount S3:
+| Variable | Purpose |
+| --- | --- |
+| `NITROARCHIVE_KEY` | Archive encryption key |
+| `AWS_ACCESS_KEY_ID` | AWS or S3-compatible access key |
+| `AWS_SECRET_ACCESS_KEY` | AWS or S3-compatible secret key |
+| `AWS_SESSION_TOKEN` | Temporary credential session token |
+| `AWS_REGION` | AWS or provider region |
+| `AWS_PROFILE` | Shared AWS profile |
+| `AWS_SHARED_CREDENTIALS_FILE` | Alternate credentials file |
+| `AWS_CONFIG_FILE` | Alternate AWS configuration file |
+| `NITROARCHIVE_S3_ENDPOINT` | Custom S3-compatible endpoint |
+| `NITROARCHIVE_S3_PATH_STYLE` | Force path-style bucket addressing |
 
-    nitroarchive --fuse s3://my-bucket/images/source.nar /mnt/nitro
+## Recovery from an incomplete archive
 
-The mount is read-only and uses FUSE's `allow_other` setting so users other than the mounting user can access it. Non-root users may need `user_allow_other` enabled in `/etc/fuse.conf`. Unmount with the platform's normal command, such as `fusermount3 -u /mnt/nitro` or `umount /mnt/nitro`. On SIGINT or SIGTERM, NitroArchive attempts a graceful unmount and falls back to a forced/lazy unmount after five seconds.
+Streaming decompression emits every complete block and tolerates a truncated trailing record. This can recover data written before an interrupted transfer:
 
-The final index must be present for FUSE mode. Streaming decompression can recover complete blocks from an incomplete archive, but random access requires a complete final footer/index in this release.
+```bash
+nitroarchive -d -i incomplete.nar -o recovered.img
+```
 
-## S3 configuration
+Check how much was recovered:
 
-NitroArchive uses the standard AWS SDK credential chain. Common variables include:
+```bash
+stat -c '%n: %s bytes' recovered.img
+```
 
-- `AWS_ACCESS_KEY_ID`
-- `AWS_SECRET_ACCESS_KEY`
-- `AWS_SESSION_TOKEN`
-- `AWS_REGION`
-- `AWS_PROFILE`
-- `AWS_SHARED_CREDENTIALS_FILE`
-- `AWS_CONFIG_FILE`
-- `NITROARCHIVE_S3_ENDPOINT` for an S3-compatible endpoint
-- `NITROARCHIVE_S3_PATH_STYLE=true` to force path-style bucket addressing
+Authentication failures, damaged record headers, and invalid compressed blocks remain errors. Recovery does not bypass encryption or integrity checks.
 
-### AWS
+## Command reference
 
-    export AWS_PROFILE=archive-reader
-    export AWS_REGION=eu-west-1
-    nitroarchive --fuse s3://company-archives/disk.nar /mnt/nitro
+```text
+nitroarchive -c [options]              Compress
+nitroarchive -d [options]              Decompress
+nitroarchive --fuse SOURCE MOUNT_POINT Mount an archive
+nitroarchive -wizardconfig             Configure defaults interactively
+```
 
-S3 inputs require `s3:GetObject` for both `HeadObject` and range `GetObject` operations. S3 outputs require `s3:PutObject`.
+Common options:
 
-### OVHcloud Object Storage
+| Option | Description |
+| --- | --- |
+| `-c` | Compress input |
+| `-d` | Decompress an archive |
+| `-i PATH` | Input file, URL, S3 URL, or `-` for stdin |
+| `-o PATH` | Output file, S3 URL, or `-` for stdout |
+| `-block-size BYTES` | Uncompressed bytes per seekable block |
+| `-checkpoint BYTES` | Uncompressed bytes between index snapshots |
+| `-key KEY` | AES-256 key in hex or base64 |
+| `-verbose` | Print progress and strategy details to stderr |
+| `-fuse` | Mount an archive read-only |
+| `-wizardconfig` | Run the configuration wizard |
+| `-input-size BYTES` | Declare the input size when it cannot be detected, for example for stdin; it drives the percentage, ETA, and S3 part-size choice |
+| `-s3-part-size BYTES` | S3 multipart part size; `0` chooses it automatically and falls back to 1 GiB with a warning when the size is unknown |
 
-Use the endpoint matching the OVH region and credentials supplied by OVH:
+Display the options supported by the installed version:
 
-    export AWS_ACCESS_KEY_ID='...'
-    export AWS_SECRET_ACCESS_KEY='...'
-    export AWS_REGION='gra'
-    export NITROARCHIVE_S3_ENDPOINT='https://s3.gra.io.cloud.ovh.net'
-    export NITROARCHIVE_S3_PATH_STYLE=false
-    nitroarchive --fuse s3://archive-bucket/disk.nar /mnt/nitro
+```bash
+nitroarchive -h
+```
 
-Change `gra` and the endpoint for the selected OVH region.
+## How the format works
 
-### Wasabi
+A `.nar` stream contains:
 
-    export AWS_ACCESS_KEY_ID='...'
-    export AWS_SECRET_ACCESS_KEY='...'
-    export AWS_REGION='us-east-1'
-    export NITROARCHIVE_S3_ENDPOINT='https://s3.us-east-1.wasabisys.com'
-    export NITROARCHIVE_S3_PATH_STYLE=false
-    nitroarchive --fuse s3://archive-bucket/disk.nar /mnt/nitro
+1. A fixed-size header.
+2. Independently compressed Zstandard block records.
+3. Periodic complete index snapshots.
+4. A complete final index.
+5. A fixed-size footer pointing to the final index.
 
-Use the Wasabi endpoint and region where the bucket was created.
+```text
+input stream
+     |
+     v
+split into blocks
+     |
+     v
+parallel Zstandard compression
+     |
+     v
+ordered block records
+     |
+     +--> checkpoint indexes
+     |
+     v
+final index + footer
+```
 
-## On-disk format
+When encryption is enabled, every compressed block and index payload is independently encrypted and authenticated with AES-256-GCM. Public framing remains available for transport and record discovery, while the detailed index requires the key.
 
-All integers are little-endian. The stream consists of:
+## Troubleshooting
 
-1. A fixed 64-byte header containing magic, version, feature flags, configured sizes, encryption nonce prefix, and CRC.
-2. Framed block and index records. Each 32-byte record header contains type, sequence, uncompressed offset/length, payload length, and CRC.
-3. Independently compressed Zstandard block payloads.
-4. Periodic complete index records.
-5. A complete final index record.
-6. A fixed 24-byte footer containing the final index offset and length.
+### `archive is encrypted; provide a 32-byte AES-256 key`
 
-When encryption is enabled, each record payload is independently encrypted with AES-256-GCM. The public framing permits transport and range discovery, while authenticated encrypted indexes prevent disclosure of the detailed block table without the key.
+Set the same key used when creating the archive:
 
-Because blocks are independent, changing block size trades compression ratio and request count against seek granularity. Larger blocks generally compress better; smaller blocks reduce data fetched for small random reads.
+```bash
+export NITROARCHIVE_KEY="$(cat nitroarchive.key)"
+nitroarchive -d -i encrypted.nar -o restored.img
+```
+
+### HTTP source has no valid `Content-Length`
+
+The remote server must provide a valid `Content-Length`. For mounting and efficient random access, it must also honor `Range` requests.
+
+Test the server:
+
+```bash
+curl -I https://downloads.example.com/source.nar
+curl -i -H 'Range: bytes=0-63' https://downloads.example.com/source.nar
+```
+
+The range request should normally return `206 Partial Content`.
+
+### FUSE reports an `allow_other` error
+
+Enable `user_allow_other` in `/etc/fuse.conf`, or run under an account and system configuration permitted to create `allow_other` mounts.
+
+### FUSE cannot mount an incomplete archive
+
+Streaming decompression can recover complete blocks, but mounting requires the final footer and index. Recover the stream first:
+
+```bash
+nitroarchive -d -i incomplete.nar -o recovered.img
+```
+
+### S3 requests use the wrong URL style
+
+Try path-style addressing for providers that do not support virtual-hosted bucket URLs:
+
+```bash
+export NITROARCHIVE_S3_PATH_STYLE=true
+```
+
+### Preserve sparse disk images when restoring
+
+NitroArchive outputs a byte stream and does not recreate sparse extents automatically. On supported systems, pipe through a sparse-aware copy:
+
+```bash
+nitroarchive -d -i disk.img.nar | cp --sparse=always /dev/stdin disk.img
+```
+
+## Security notes
+
+- Prefer `NITROARCHIVE_KEY` over `-key` to reduce exposure in process listings.
+- Do not commit `.nitroarchiverc`, `.env` files, keys, or cloud credentials.
+- Use short-lived cloud credentials where possible.
+- Keep encryption keys in a secret manager and back them up separately.
+- Treat mounted remote archives as dependent on the availability and integrity of the remote service.
+- Verify important restores with a cryptographic checksum.
+
+Example verification workflow:
+
+```bash
+sha256sum source.img > source.img.sha256
+nitroarchive -c -i source.img -o source.img.nar
+rm source.img
+nitroarchive -d -i source.img.nar -o source.img
+sha256sum -c source.img.sha256
+```
+
+## Current limitations
+
+- Each archive represents one byte stream.
+- FUSE exposes only one file, `data`.
+- HTTP output is not supported; use a local file, stdout, or S3 output.
+- Random access requires a complete final index and footer.
+- FUSE availability and permissions depend on the host operating system.
+
+## License and attribution
+
+nitro-archive-live is distributed under the Apache License 2.0. See
+[`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+
+```text
+nitro-archive-live
+Copyright (c) 2026 Antonio Vega Alvarez
+https://github.com/tonivega/nitro-archive-live
+nar@nitrobutton.com
+```
+
+Redistributions in source or binary form, with or without modification, must
+retain the copyright notice and reproduce the contents of the `NOTICE` file.
+Commercial and closed-source use is permitted as long as the attribution above is
+preserved.
+
+Every run prints the version, the project URL, and the contact address to standard
+error, so the attribution also travels with the executable.
+
+## Additional documentation
+
+See [`DEVEL.md`](DEVEL.md) for detailed implementation notes and the on-disk format description.

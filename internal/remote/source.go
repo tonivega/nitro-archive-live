@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Antonio Vega Alvarez
+// Licensed under the Apache License, Version 2.0.
+// https://github.com/tonivega/nitro-archive-live - nar@nitrobutton.com
+
 package remote
 
 import (
@@ -155,35 +159,77 @@ func newS3Client(ctx context.Context, defaults appconfig.Config) (*s3.Client, er
 	}), nil
 }
 
+// Warnings receives non-fatal diagnostics such as the multipart part-size warning.
+var Warnings io.Writer = os.Stderr
+
+const (
+	// MinimumPartSize is the smallest part size allowed by S3 for all but the last part.
+	MinimumPartSize = int64(5 << 20)
+	// MaximumPartSize is the largest part size allowed by S3.
+	MaximumPartSize = int64(5 << 30)
+	// DefaultUnknownPartSize is used when the final object size cannot be determined.
+	DefaultUnknownPartSize = int64(1 << 30)
+
+	maxParts    = int64(10000)
+	targetParts = int64(9000)
+)
+
 // CreateWithConfig streams a new object to an S3 URL using a multipart upload.
 func CreateWithConfig(ctx context.Context, name string, defaults appconfig.Config) (io.WriteCloser, error) {
-	return CreateWithConfigSized(ctx, name, defaults, 0)
+	return CreateWithConfigSized(ctx, name, defaults, 0, 0)
 }
 
-func CreateWithConfigSized(ctx context.Context, name string, defaults appconfig.Config, expectedSize int64) (io.WriteCloser, error) {
+// CreateWithConfigSized streams a new object to an S3 URL using a multipart upload.
+// expectedSize is the best estimate of the final object size, and requestedPartSize
+// overrides the automatic choice when it is greater than zero.
+func CreateWithConfigSized(ctx context.Context, name string, defaults appconfig.Config, expectedSize, requestedPartSize int64) (io.WriteCloser, error) {
 	bucket, key, err := parseS3URL(name)
 	if err != nil { return nil, err }
 	client, err := newS3Client(ctx, defaults)
 	if err != nil { return nil, err }
+	partSize, determined := choosePartSize(expectedSize, requestedPartSize)
+	if !determined {
+		fmt.Fprintf(Warnings, "nitro-archive-live: warning: the S3 multipart part size could not be determined because the final object size is unknown; defaulting to %s per part (maximum object size %s). Use -s3-part-size to set it explicitly, or -input-size to declare the input size.\n",
+			formatSize(partSize), formatSize(partSize*maxParts))
+	}
 	created, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: &bucket, Key: &key})
 	if err != nil { return nil, err }
 	if created.UploadId == nil { return nil, errors.New("S3 did not return a multipart upload ID") }
-	partSize := choosePartSize(expectedSize)
-	return &s3Sink{ctx: ctx, client: client, bucket: bucket, key: key, uploadID: *created.UploadId, partSize: partSize, buffer: make([]byte, 0, partSize)}, nil
+	return &s3Sink{ctx: ctx, client: client, bucket: bucket, key: key, uploadID: *created.UploadId, partSize: int(partSize), buffer: make([]byte, 0, partSize)}, nil
 }
 
-func choosePartSize(expectedSize int64) int {
-	const (
-		minimum = int64(8 << 20)
-		unknown = int64(512 << 20)
-		targetParts = int64(9000)
-		mib = int64(1 << 20)
-	)
-	if expectedSize <= 0 { return int(unknown) }
+// choosePartSize returns the multipart part size and whether it could be
+// determined from the requested value or the expected object size.
+func choosePartSize(expectedSize, requested int64) (int64, bool) {
+	if requested > 0 {
+		return clampPartSize(requested), true
+	}
+	if expectedSize <= 0 {
+		return DefaultUnknownPartSize, false
+	}
+	const mib = int64(1 << 20)
 	part := (expectedSize + targetParts - 1) / targetParts
-	if part < minimum { part = minimum }
 	part = ((part + mib - 1) / mib) * mib
-	return int(part)
+	return clampPartSize(part), true
+}
+
+func clampPartSize(part int64) int64 {
+	if part < MinimumPartSize { return MinimumPartSize }
+	if part > MaximumPartSize { return MaximumPartSize }
+	return part
+}
+
+func formatSize(n int64) string {
+	switch {
+	case n >= 1<<30 && n%(1<<30) == 0:
+		return fmt.Sprintf("%d GiB", n/(1<<30))
+	case n >= 1<<30:
+		return fmt.Sprintf("%.2f GiB", float64(n)/float64(int64(1)<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%d MiB", n/(1<<20))
+	default:
+		return fmt.Sprintf("%d bytes", n)
+	}
 }
 
 func Open(ctx context.Context, name string) (Source, error) {

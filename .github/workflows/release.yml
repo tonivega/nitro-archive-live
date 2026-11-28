@@ -1,0 +1,166 @@
+# Copyright (c) 2026 Antonio Vega Alvarez
+# Licensed under the Apache License, Version 2.0.
+#
+# Every push to the release branch runs the tests, builds the binaries for all
+# supported platforms, creates an incrementing v1.0.X tag, and publishes a
+# GitHub release containing the binaries and the source code.
+name: release
+
+on:
+  push:
+    branches:
+      - release
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: '1.23'
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+  release:
+    name: Build and publish
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Determine the next v1.0.X version
+        id: version
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+          latest="$(git tag --list 'v1.0.*' | sed -n 's/^v1\.0\.\([0-9][0-9]*\)$/\1/p' | sort -n | tail -n 1)"
+          if [ -z "${latest}" ]; then
+            next=0
+          else
+            next=$((latest + 1))
+          fi
+          version="v1.0.${next}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Next release version: ${version}"
+
+      - name: Build the release binaries
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p bin dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            goos="${target%/*}"
+            goarch="${target#*/}"
+            name="nitro-archive-live-${goos}-${goarch}"
+            binary="${name}"
+            if [ "${goos}" = windows ]; then
+              binary="${name}.exe"
+            fi
+            echo "::group::build ${target}"
+            if ! CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" go build -trimpath \
+                -ldflags "-s -w -X main.programVersion=${VERSION}" \
+                -o "bin/${binary}" ./cmd/nitro-archive-live; then
+              echo "warning: target ${target} is not supported by this source tree and was skipped"
+              rm -f "bin/${binary}"
+              echo "::endgroup::"
+              continue
+            fi
+            staging="$(mktemp -d)"
+            cp "bin/${binary}" "${staging}/"
+            cp LICENSE NOTICE README.md "${staging}/"
+            if [ "${goos}" = windows ]; then
+              (cd "${staging}" && zip -q -r "${GITHUB_WORKSPACE}/dist/${name}-${VERSION}.zip" .)
+            else
+              tar -czf "dist/${name}-${VERSION}.tar.gz" -C "${staging}" .
+            fi
+            rm -rf "${staging}"
+            echo "::endgroup::"
+          done
+          ls -l bin dist
+
+      - name: Package the source code
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          git archive --format=tar.gz \
+            --prefix="nitro-archive-live-${VERSION}/" \
+            -o "dist/nitro-archive-live-${VERSION}-source.tar.gz" HEAD
+          git archive --format=zip \
+            --prefix="nitro-archive-live-${VERSION}/" \
+            -o "dist/nitro-archive-live-${VERSION}-source.zip" HEAD
+
+      - name: Create the checksum file
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          cat SHA256SUMS.txt
+
+      - name: Create the release tag
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a "${VERSION}" -m "nitro-archive-live ${VERSION}"
+          git push origin "refs/tags/${VERSION}"
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          notes="$(printf '%s\n' \
+            "nitro-archive-live ${VERSION}" \
+            "" \
+            "Binaries for Linux, macOS, and (when supported) Windows on x86-64 and arm64," \
+            "plus the complete source code and SHA-256 checksums." \
+            "" \
+            "Copyright (c) 2026 Antonio Vega Alvarez" \
+            "https://github.com/tonivega/nitro-archive-live" \
+            "nar@nitrobutton.com" \
+            "" \
+            "Licensed under the Apache License 2.0. Redistributions must keep the copyright" \
+            "notice and the NOTICE file.")"
+          gh release create "${VERSION}" dist/* \
+            --target "${GITHUB_SHA}" \
+            --title "nitro-archive-live ${VERSION}" \
+            --notes "${notes}"
+
+      - name: Upload the release binaries as workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nitro-archive-live-${{ steps.version.outputs.version }}
+          path: dist/
+          if-no-files-found: error

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Antonio Vega Alvarez
+// Licensed under the Apache License, Version 2.0.
+// https://github.com/tonivega/nitro-archive-live - nar@nitrobutton.com
+
 // Package nar implements the NitroArchive streaming, seekable archive format.
 package nar
 

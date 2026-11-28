@@ -1,0 +1,130 @@
+# Copyright (c) 2026 Antonio Vega Alvarez
+# Licensed under the Apache License, Version 2.0.
+name: build
+
+on:
+  push:
+    branches-ignore:
+      - release
+  pull_request:
+  workflow_dispatch:
+
+env:
+  GO_VERSION: '1.23'
+
+jobs:
+  test:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build
+        run: |
+          go build -trimpath \
+            -ldflags "-X main.programVersion=v1.0.0-ci" \
+            -o bin/nitro-archive-live ./cmd/nitro-archive-live
+
+      - name: Show the command line syntax and version
+        run: ./bin/nitro-archive-live -h || true
+
+  cross-build:
+    name: Cross build ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            experimental: false
+          - goos: linux
+            goarch: arm64
+            experimental: false
+          - goos: darwin
+            goarch: amd64
+            experimental: false
+          - goos: darwin
+            goarch: arm64
+            experimental: false
+          - goos: windows
+            goarch: amd64
+            experimental: true
+          - goos: windows
+            goarch: arm64
+            experimental: true
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Build
+        env:
+          CGO_ENABLED: '0'
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          go build -trimpath \
+            -ldflags "-s -w -X main.programVersion=v1.0.0-ci" \
+            -o "bin/nitro-archive-live-${{ matrix.goos }}-${{ matrix.goarch }}" \
+            ./cmd/nitro-archive-live
+
+  docker-build:
+    name: Containerized test and build script
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Run build.sh
+        run: bash ./build.sh
+
+      - name: Show the build log
+        if: always()
+        run: cat build.log || true
+
+      - name: Upload the build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nitro-archive-live-build-log
+          path: build.log
+          if-no-files-found: warn
+
+      - name: List the produced executables
+        run: ls -l bin
+
+      - name: Upload development binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: nitro-archive-live-development-binaries
+          path: bin/
+          if-no-files-found: error

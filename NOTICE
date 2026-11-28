@@ -1,0 +1,35 @@
+nitro-archive-live (NitroArchive)
+Copyright (c) 2026 Antonio Vega Alvarez
+
+This product is licensed under the Apache License, Version 2.0 (see the LICENSE
+file in the root of this repository).
+
+ATTRIBUTION
+-----------
+
+Anyone redistributing this software, in source or binary form, with or without
+modification, must retain the copyright notice above and reproduce the following
+attribution in the documentation and/or other materials provided with the
+distribution:
+
+    nitro-archive-live
+    Copyright (c) 2026 Antonio Vega Alvarez
+    https://github.com/tonivega/nitro-archive-live
+    nar@nitrobutton.com
+
+The program itself prints this attribution to standard error on every run.
+Please keep that notice intact in redistributed builds.
+
+THIRD-PARTY COMPONENTS
+----------------------
+
+This product includes third-party software distributed under their own licenses:
+
+  * github.com/klauspost/compress        - BSD-3-Clause / Apache-2.0 / MIT
+  * github.com/hanwen/go-fuse/v2         - BSD-3-Clause
+  * github.com/aws/aws-sdk-go-v2 (and
+    its service/internal modules)        - Apache-2.0
+  * github.com/aws/smithy-go             - Apache-2.0
+  * golang.org/x/sys                     - BSD-3-Clause
+
+Refer to each project for its full license text.
